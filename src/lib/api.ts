@@ -59,8 +59,8 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     }
   } catch {}
 
-  // Always prefer backend server for R2 and system management routes; only route directly to fallback if known static host
-  if (isExplicitStaticHost && isDecoupledStaticMode && !endpoint.startsWith('/r2/')) {
+  // Always prefer backend server for R2 and system management routes; only route directly to fallback if static host mode is active
+  if (isDecoupledStaticMode && !endpoint.startsWith('/r2/')) {
     return (await handleClientFallbackRequest(endpoint, options, token)) as T;
   }
 
@@ -96,7 +96,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       if (isUploadEndpoint && !isExplicitStaticHost) {
         throw new Error('Servidor indisponível no momento para receber uploads.');
       }
-      if (isExplicitStaticHost) isDecoupledStaticMode = true;
+      isDecoupledStaticMode = true;
       return (await handleClientFallbackRequest(endpoint, options, token)) as T;
     }
 
@@ -117,16 +117,23 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
       localStorage.removeItem(TOKEN_KEY);
       throw new Error(data?.error || 'Sua sessão expirou. Por favor, faça login novamente para continuar.');
     }
-    // If 404 on API endpoint, host is static, route to fallback
-    if (response.status === 404 && !isUploadEndpoint) {
-      if (isExplicitStaticHost) isDecoupledStaticMode = true;
+    // Static hosts (e.g. Cloudflare Pages, Firebase Hosting, Nginx) return 404, 405 (Method Not Allowed on POST/PUT/DELETE) or 501 for /api/*
+    if ((response.status === 404 || response.status === 405 || response.status === 501) && !isUploadEndpoint) {
+      if (
+        isExplicitStaticHost ||
+        response.status === 405 ||
+        response.status === 501 ||
+        !contentType.includes('application/json')
+      ) {
+        isDecoupledStaticMode = true;
+      }
       return (await handleClientFallbackRequest(endpoint, options, token)) as T;
     }
     throw new Error(data?.error || data?.message || `Erro no servidor (${response.status}): Falha ao processar a requisição.`);
   }
 
   if (!response || parseFailed) {
-    if (isUploadEndpoint || !isExplicitStaticHost) {
+    if (isUploadEndpoint || (!isExplicitStaticHost && !isDecoupledStaticMode)) {
       const msg =
         networkError?.name === 'AbortError'
           ? 'Tempo limite excedido durante a operação. Tente novamente.'

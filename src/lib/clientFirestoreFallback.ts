@@ -621,7 +621,10 @@ export async function handleClientFallbackRequest(
   const body = options.body && typeof options.body === 'string' ? JSON.parse(options.body) : {};
   const pathOnly = endpoint.split('?')[0];
   const isPlayerPoll = pathOnly === '/player/current' || pathOnly === '/player/active-call';
-  const dbData = await loadCloudDb(isPlayerPoll && Date.now() - getLastRestartCommandTimestamp() < 10000);
+  const shouldForceCloud =
+    pathOnly === '/auth/login' ||
+    (isPlayerPoll && Date.now() - getLastRestartCommandTimestamp() < 10000);
+  const dbData = await loadCloudDb(shouldForceCloud);
 
   // 1. AUTH LOGIN
   if (pathOnly === '/auth/login' && method === 'POST') {
@@ -632,11 +635,14 @@ export async function handleClientFallbackRequest(
       const pCode = String(playerCode || effectiveToken || '').trim().toLowerCase();
       const player = (dbData.players || []).find(
         (p: any) =>
-          (p.access_token === effectiveToken || String(p.code || '').toLowerCase() === pCode) &&
-          p.status === 'active'
+          (p.access_token === effectiveToken || String(p.code || '').trim().toLowerCase() === pCode) &&
+          p.status !== 'inactive'
       );
       if (!player) throw new Error('Código ou Token de Player não encontrado ou inativo.');
       const company = (dbData.companies || []).find((c: any) => c.id === player.company_id);
+      if (company && company.status === 'inactive') {
+        throw new Error('Empresa do Player está inativa.');
+      }
       const playerUser = (dbData.users || []).find((u: any) => u.id === player.user_id) || {
         id: `usr-pl-${player.id}`,
         name: player.name,
@@ -746,7 +752,12 @@ export async function handleClientFallbackRequest(
     if (!authCtx) throw new Error('Sessão inválida ou expirada.');
     const { user } = authCtx;
     const company = user.company_id ? (dbData.companies || []).find((c: any) => c.id === user.company_id) : null;
-    const player = user.role === 'player' ? (dbData.players || []).find((p: any) => p.user_id === user.id) : null;
+    const player =
+      user.role === 'player'
+        ? (dbData.players || []).find(
+            (p: any) => (authCtx.playerId && p.id === authCtx.playerId) || p.user_id === user.id
+          )
+        : null;
     return {
       user: {
         id: user.id,
@@ -2739,12 +2750,12 @@ export async function handleClientFallbackRequest(
 
   if (pathOnly === '/player/current' && method === 'GET') {
     const qs = new URLSearchParams(endpoint.split('?')[1] || '');
-    const code = qs.get('code');
-    const tok = qs.get('token');
+    const code = qs.get('code')?.trim();
+    const tok = qs.get('token')?.trim();
     let player = (dbData.players || []).find(
       (p: any) =>
-        (code && String(p.code || '').toLowerCase() === code.toLowerCase()) ||
-        (tok && (p.access_token === tok || String(p.code || '').toLowerCase() === tok.toLowerCase()))
+        (code && String(p.code || '').trim().toLowerCase() === code.toLowerCase()) ||
+        (tok && (p.access_token === tok || String(p.code || '').trim().toLowerCase() === tok.toLowerCase()))
     );
     if (!player && authCtx?.playerId) {
       player = (dbData.players || []).find((p: any) => p.id === authCtx.playerId);

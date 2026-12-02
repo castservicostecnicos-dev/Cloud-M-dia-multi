@@ -172,7 +172,7 @@ apiRouter.post('/auth/seed-demo-data', (_req, res) => {
   }
 });
 
-apiRouter.post('/auth/login', (req, res) => {
+apiRouter.post('/auth/login', async (req, res) => {
   const { email, password, playerCode, playerToken, token: inputToken } = req.body;
   let data = db.getData();
 
@@ -182,7 +182,7 @@ apiRouter.post('/auth/login', (req, res) => {
     (email && ['empresa@drogariasp.com.br', 'operador@drogariasp.com.br', 'empresa@supermercado.com.br', 'operador@supermercado.com.br'].includes(String(email).trim().toLowerCase()));
 
   if (isDemoRequest) {
-    const playerExists = playerCode ? data.players.some((p) => p.code.toUpperCase() === String(playerCode).trim().toUpperCase()) : true;
+    const playerExists = playerCode ? data.players.some((p) => String(p.code || '').trim().toUpperCase() === String(playerCode).trim().toUpperCase()) : true;
     const userExists = email ? data.users.some((u) => u.email.toLowerCase() === String(email).trim().toLowerCase()) : true;
     if (!playerExists || !userExists) {
       console.log('Detectado acesso a credencial de demonstração ausente. Restaurando dados de teste automaticamente...');
@@ -194,16 +194,26 @@ apiRouter.post('/auth/login', (req, res) => {
   // Alternative login by player token or player code (e.g. for TV / Player screen auto-launch)
   const effectiveToken = (playerToken || inputToken || (playerCode && String(playerCode).trim().startsWith('tok_') ? playerCode : null))?.trim();
   if (effectiveToken || playerCode) {
-    let player: Player | undefined;
-    if (effectiveToken) {
-      player = data.players.find(
-        (p) => (p.access_token === effectiveToken || p.code.toLowerCase() === effectiveToken.toLowerCase()) && p.status === 'active'
-      );
-    }
-    if (!player && playerCode) {
-      player = data.players.find(
-        (p) => p.code.toLowerCase() === String(playerCode).trim().toLowerCase() && p.status === 'active'
-      );
+    const findActivePlayer = (source: typeof data) => {
+      let found: Player | undefined;
+      if (effectiveToken) {
+        found = source.players.find(
+          (p) => (p.access_token === effectiveToken || String(p.code || '').trim().toLowerCase() === effectiveToken.toLowerCase()) && p.status !== 'inactive'
+        );
+      }
+      if (!found && playerCode) {
+        found = source.players.find(
+          (p) => String(p.code || '').trim().toLowerCase() === String(playerCode).trim().toLowerCase() && p.status !== 'inactive'
+        );
+      }
+      return found;
+    };
+
+    let player = findActivePlayer(data);
+    if (!player) {
+      await db.syncFromFirestore(true).catch(() => false);
+      data = db.getData();
+      player = findActivePlayer(data);
     }
     if (!player) {
       return res.status(401).json({ error: 'Código ou Token de Player inválido ou inativo.' });
@@ -214,10 +224,23 @@ apiRouter.post('/auth/login', (req, res) => {
       return res.status(403).json({ error: 'Empresa do Player está inativa.' });
     }
 
-    const playerUser = data.users.find((u) => u.id === player.user_id && u.active);
-    if (!playerUser) {
-      return res.status(401).json({ error: 'Usuário do Player não encontrado.' });
+    const existingUser = data.users.find((u) => u.id === player.user_id);
+    if (existingUser && !existingUser.active) {
+      return res.status(401).json({ error: 'Usuário do Player está inativo.' });
     }
+    const playerUser = existingUser || {
+      id: player.user_id || `usr-pl-${player.id}`,
+      name: player.name,
+      email: `${player.code}@player.local`,
+      role: 'player' as const,
+      company_id: player.company_id,
+      active: true,
+      must_change_password: false,
+      password_hash: '',
+      salt: '',
+      created_at: player.created_at || new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
 
     const token = createSession(playerUser, player.id);
     realtimeHub.recordHeartbeat(player.id);
