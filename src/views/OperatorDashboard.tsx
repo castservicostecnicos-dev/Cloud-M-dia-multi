@@ -46,6 +46,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   }, [activeTab]);
 
   const [players, setPlayers] = useState<DiagnosticPlayerData[]>([]);
+  const [operatorStore, setOperatorStore] = useState<{ id: string; name: string; code?: string } | null>(null);
 
   // Persistent Player selection via localStorage
   const [selectedPlayerId, setSelectedPlayerId] = useState<string>(() => {
@@ -107,21 +108,32 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     return () => clearTimeout(timer);
   }, [callText]);
 
+  const syncOperatorPlayers = (res: Awaited<ReturnType<typeof api.getOperatorDashboard>>) => {
+    const playerList = Array.isArray(res?.players) ? res.players : [];
+    setPlayers(playerList);
+    setOperatorStore(res?.operator_store || null);
+    if (playerList.length > 0) {
+      setSelectedPlayerId((prev) => {
+        const match = playerList.find((p: any) => p.id === prev);
+        const validId = match ? (match as any).id : (playerList[0] as any).id;
+        try {
+          localStorage.setItem('indoor_op_player_id', validId);
+        } catch {}
+        return validId;
+      });
+    } else {
+      setSelectedPlayerId('');
+      setDiagnosticPlayerId('');
+      try {
+        localStorage.removeItem('indoor_op_player_id');
+      } catch {}
+    }
+  };
+
   const loadData = async () => {
     try {
       const res = await api.getOperatorDashboard();
-      const playerList = Array.isArray(res?.players) ? res.players : [];
-      setPlayers(playerList);
-      if (playerList.length > 0) {
-        setSelectedPlayerId((prev) => {
-          const match = playerList.find((p: any) => p.id === prev);
-          const validId = match ? (match as any).id : (playerList[0] as any).id;
-          try {
-            localStorage.setItem('indoor_op_player_id', validId);
-          } catch {}
-          return validId;
-        });
-      }
+      syncOperatorPlayers(res);
     } catch (err: any) {
       showToast('error', err.message || 'Erro ao carregar dados do operador.');
     }
@@ -133,14 +145,7 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
     const interval = setInterval(() => {
       api.getOperatorDashboard()
         .then((res) => {
-          const playerList = Array.isArray(res?.players) ? res.players : [];
-          setPlayers(playerList);
-          if (playerList.length > 0) {
-            setSelectedPlayerId((prev) => {
-              const match = playerList.find((p: any) => p.id === prev);
-              return match ? (match as any).id : (playerList[0] as any).id;
-            });
-          }
+          syncOperatorPlayers(res);
         })
         .catch(() => {});
     }, 4000);
@@ -148,10 +153,12 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
   }, []);
 
   const handleTriggerCall = async (overridePriority?: boolean) => {
-    const targetPlayer = players.find((p) => p.id === selectedPlayerId) || players[0];
-    const targetPlayerId = targetPlayer?.id || selectedPlayerId;
+    const targetPlayer =
+      players.find((p) => p.id === selectedPlayerId) ||
+      (players.length === 1 ? players[0] : undefined);
+    const targetPlayerId = targetPlayer?.id || '';
     if (!targetPlayerId) {
-      showToast('error', 'Selecione um player de exibição.');
+      showToast('error', 'Selecione um player autorizado da sua unidade.');
       return;
     }
     if (!callText.trim()) {
@@ -384,10 +391,17 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
           {/* 1. SELEÇÃO RÁPIDA DO PLAYER DESTINO */}
           <div className="rounded-xl border border-slate-700 bg-slate-800 p-4 shadow-sm">
             <div className="flex items-center justify-between mb-2.5 flex-wrap gap-2">
-              <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
-                <Monitor className="h-4 w-4 text-blue-400" />
-                <span>1. Player Destino da Chamada</span>
-              </label>
+              <div className="flex items-center gap-2 flex-wrap">
+                <label className="text-[10px] font-bold uppercase tracking-widest text-slate-400 flex items-center gap-1.5">
+                  <Monitor className="h-4 w-4 text-blue-400" />
+                  <span>1. Player Destino da Chamada</span>
+                </label>
+                {operatorStore && (
+                  <span className="px-2 py-0.5 rounded bg-indigo-950/90 text-indigo-300 border border-indigo-700/70 text-[10px] font-bold uppercase tracking-wide">
+                    Unidade: {operatorStore.name}
+                  </span>
+                )}
+              </div>
 
               {selectedPlayer && (
                 <div className="flex items-center gap-3">
@@ -415,7 +429,9 @@ export const OperatorDashboard: React.FC<OperatorDashboardProps> = ({
 
             {players.length === 0 ? (
               <p className="text-xs text-slate-400 py-2">
-                Nenhum player cadastrado na sua empresa.
+                {operatorStore
+                  ? `Nenhum player ativo vinculado à unidade ${operatorStore.name}.`
+                  : 'Nenhum player cadastrado na sua empresa.'}
               </p>
             ) : players.length === 1 ? (
               /* Caso haja apenas 1 player: exibição compacta e direta */

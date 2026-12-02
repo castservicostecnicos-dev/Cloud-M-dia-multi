@@ -45,6 +45,15 @@ class RealtimeHub {
     }
   }
 
+  private getCallTimestampMs(call: PlayerCall): number {
+    const numericTs = Number(call.timestamp || 0);
+    if (numericTs > 0 && Number.isFinite(numericTs)) {
+      return numericTs;
+    }
+    const parsed = call.created_at ? new Date(call.created_at).getTime() : 0;
+    return Number.isFinite(parsed) ? parsed : 0;
+  }
+
   public addClient(client: SSEClient) {
     this.clients.push(client);
 
@@ -53,8 +62,9 @@ class RealtimeHub {
       client.res.write(`data: ${JSON.stringify({ type: 'CONNECTED', timestamp: Date.now() })}\n\n`);
 
       // If this player has an ongoing active call, deliver it immediately on connect
-      if (client.playerId) {
-        const active = this.getActiveCall(client.playerId);
+      const lookupKey = client.playerId || client.playerCode;
+      if (lookupKey) {
+        const active = this.getActiveCall(lookupKey);
         if (active) {
           const payload = JSON.stringify({ type: 'CALL_EVENT', call: active, data: active });
           client.res.write(`data: ${payload}\n\n`);
@@ -81,32 +91,48 @@ class RealtimeHub {
         p.code.toLowerCase() === target ||
         (p.access_token && p.access_token.toLowerCase() === target)
     );
-    const playerId = player ? player.id : target;
-    const playerCode = player ? player.code.toLowerCase() : target;
+    const playerId = player ? player.id : (playerIdOrCode || '').trim();
+    const playerIdLower = playerId.toLowerCase();
+    const playerCodeLower = player ? player.code.toLowerCase() : target;
 
-    const memoryCall = this.activeCalls.get(playerId) || this.activeCalls.get(playerCode);
+    const memoryCall =
+      this.activeCalls.get(playerId) ||
+      this.activeCalls.get(playerIdLower) ||
+      (playerCodeLower ? this.activeCalls.get(playerCodeLower) : undefined);
     const now = Date.now();
 
     if (memoryCall) {
-      const elapsed = now - new Date(memoryCall.created_at).getTime();
-      if (elapsed < (memoryCall.duration || 10) * 1000) {
+      const callTs = this.getCallTimestampMs(memoryCall);
+      const elapsed = now - callTs;
+      if (callTs > 0 && elapsed < (Number(memoryCall.duration) || 10) * 1000) {
         return memoryCall;
       } else {
         this.activeCalls.delete(playerId);
-        this.activeCalls.delete(playerCode);
+        this.activeCalls.delete(playerIdLower);
+        if (playerCodeLower) this.activeCalls.delete(playerCodeLower);
       }
     }
 
-    // Check persistent db calls
+    // Check persistent db calls (matching either player ID or player code)
     const recent = [...data.player_calls]
-      .filter((c) => c.player_id === playerId || (player && c.player_id === player.id))
-      .sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())[0];
+      .filter((c) => {
+        const callPid = String(c.player_id || '').trim().toLowerCase();
+        if (!callPid) return false;
+        return (
+          callPid === playerIdLower ||
+          callPid === target ||
+          (playerCodeLower ? callPid === playerCodeLower : false)
+        );
+      })
+      .sort((a, b) => this.getCallTimestampMs(b) - this.getCallTimestampMs(a))[0];
 
     if (recent) {
-      const elapsed = now - new Date(recent.created_at).getTime();
-      if (elapsed < (recent.duration || 10) * 1000) {
+      const callTs = this.getCallTimestampMs(recent);
+      const elapsed = now - callTs;
+      if (callTs > 0 && elapsed < (Number(recent.duration) || 10) * 1000) {
         this.activeCalls.set(playerId, recent);
-        if (playerCode) this.activeCalls.set(playerCode, recent);
+        this.activeCalls.set(playerIdLower, recent);
+        if (playerCodeLower) this.activeCalls.set(playerCodeLower, recent);
         return recent;
       }
     }
@@ -115,30 +141,43 @@ class RealtimeHub {
   }
 
   public sendCallToPlayer(call: PlayerCall) {
-    this.activeCalls.set(call.player_id, call);
+    const rawPid = String(call.player_id || '').trim();
+    const rawPidLower = rawPid.toLowerCase();
+    this.activeCalls.set(rawPid, call);
+    if (rawPidLower) this.activeCalls.set(rawPidLower, call);
+
     const targetPlayer = db.getData().players.find(
       (p) =>
-        p.id === call.player_id ||
-        p.code.toLowerCase() === call.player_id.toLowerCase()
+        p.id === rawPid ||
+        p.id.toLowerCase() === rawPidLower ||
+        p.code.toLowerCase() === rawPidLower
     );
     if (targetPlayer) {
       this.activeCalls.set(targetPlayer.id, call);
+      this.activeCalls.set(targetPlayer.id.toLowerCase(), call);
       this.activeCalls.set(targetPlayer.code.toLowerCase(), call);
     }
 
     const message = `data: ${JSON.stringify({ type: 'CALL_EVENT', call, data: call })}\n\n`;
     let deliveredCount = 0;
 
-    const targetCode = targetPlayer?.code?.toLowerCase();
-    const targetId = targetPlayer?.id || call.player_id;
+    const targetCodeLower = targetPlayer?.code?.toLowerCase();
+    const targetIdLower = (targetPlayer?.id || rawPid).toLowerCase();
 
     for (const client of this.clients) {
-      const isPlayerMatch =
-        (client.playerId && (client.playerId === targetId || client.playerId === targetCode)) ||
-        (targetCode && client.playerCode && client.playerCode.toLowerCase() === targetCode);
+      const clientPidLower = client.playerId?.trim().toLowerCase();
+      const clientCodeLower = client.playerCode?.trim().toLowerCase();
 
-      const isCompanyMonitor =
-        client.companyId && client.companyId === call.company_id && !client.playerId;
+      const isPlayerMatch =
+        Boolean(clientPidLower && (clientPidLower === targetIdLower || (targetCodeLower && clientPidLower === targetCodeLower))) ||
+        Boolean(clientCodeLower && (clientCodeLower === targetIdLower || (targetCodeLower && clientCodeLower === targetCodeLower)));
+
+      const isCompanyMonitor = Boolean(
+        client.companyId &&
+          client.companyId === call.company_id &&
+          !client.playerId &&
+          !client.playerCode
+      );
 
       if (isPlayerMatch || isCompanyMonitor) {
         try {

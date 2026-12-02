@@ -127,6 +127,9 @@ export default function App() {
 
     // Try to load cached session immediately for instant offline start
     let hasLoadedFromCache = false;
+    let cachedPlayerCode: string | undefined;
+    let cachedPlayerToken: string | undefined;
+    let cachedUserRole: string | undefined;
     try {
       const cached = localStorage.getItem('indoor_cached_session');
       if (cached) {
@@ -135,6 +138,9 @@ export default function App() {
           setUser(parsed.user);
           setCompanyInfo(parsed.company);
           setCurrentPlayer(parsed.player);
+          cachedUserRole = parsed.user.role;
+          cachedPlayerCode = parsed.player?.code || (parsed.user.role === 'player' ? String(parsed.user.email || '').split('@')[0] : undefined);
+          cachedPlayerToken = parsed.player?.access_token;
           setLoading(false);
           hasLoadedFromCache = true;
         }
@@ -158,14 +164,40 @@ export default function App() {
           localStorage.setItem('indoor_cached_session', JSON.stringify(res));
         } catch (e) {}
       })
-      .catch((err: any) => {
+      .catch(async (err: any) => {
         clearTimeout(safetyTimer);
+        const isNetworkOffline =
+          !navigator.onLine ||
+          err?.message?.includes('Failed to fetch') ||
+          err?.message?.includes('NetworkError') ||
+          err?.message?.includes('Tempo limite') ||
+          err?.name === 'AbortError';
+
         // If offline or network error, maintain cached session so player continues functioning
-        if (!navigator.onLine || err?.message?.includes('Failed to fetch') || err?.message?.includes('NetworkError') || err?.name === 'AbortError') {
+        if (isNetworkOffline) {
           console.warn('Dispositivo em modo offline; mantendo sessão em cache local.');
           return;
         }
-        // Only invalidate if the server responded with authentication rejection
+
+        // If a player device rebooted and its session token expired on the server, transparently renew via player code/token
+        if (cachedUserRole === 'player' && (cachedPlayerCode || cachedPlayerToken)) {
+          try {
+            const relogin = await api.login({
+              playerCode: cachedPlayerCode,
+              playerToken: cachedPlayerToken,
+            });
+            setStoredToken(relogin.token);
+            setUser(relogin.user);
+            setCompanyInfo(relogin.company);
+            setCurrentPlayer(relogin.player);
+            try {
+              localStorage.setItem('indoor_cached_session', JSON.stringify(relogin));
+            } catch {}
+            return;
+          } catch {}
+        }
+
+        // Only invalidate if the server responded with authentication rejection and no cached player recovery succeeded
         if (!hasLoadedFromCache) {
           setStoredToken(null);
           localStorage.removeItem('indoor_cached_session');
@@ -425,7 +457,11 @@ export default function App() {
     return (
       <>
         <OfflineIndicator />
-        <PlayerView onExit={handleLogout} />
+        <PlayerView
+          onExit={handleLogout}
+          overridePlayerCode={currentPlayer?.code}
+          overridePlayerToken={currentPlayer?.access_token}
+        />
         {exitConfirmModal}
       </>
     );

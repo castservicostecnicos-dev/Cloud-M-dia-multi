@@ -17,7 +17,18 @@ const isExplicitStaticHost =
    window.location.hostname.endsWith('.web.app') ||
    window.location.hostname.endsWith('.firebaseapp.com'));
 
-let isDecoupledStaticMode = false;
+let decoupledStaticUntil = 0;
+
+function isUsingDecoupledFallback(): boolean {
+  if (isExplicitStaticHost) return true;
+  return Date.now() < decoupledStaticUntil;
+}
+
+function activateTemporaryFallback(durationMs = 15000) {
+  if (!isExplicitStaticHost) {
+    decoupledStaticUntil = Date.now() + durationMs;
+  }
+}
 
 export function getStoredToken(): string | null {
   return localStorage.getItem(TOKEN_KEY);
@@ -31,8 +42,43 @@ export function setStoredToken(token: string | null) {
   }
 }
 
+export async function clearAppCachesAndReload(): Promise<void> {
+  try {
+    if (typeof window !== 'undefined' && 'serviceWorker' in navigator) {
+      const regs = await navigator.serviceWorker.getRegistrations().catch(() => []);
+      await Promise.all(regs.map((r) => r.unregister().catch(() => false)));
+    }
+  } catch {}
+  try {
+    if (typeof window !== 'undefined' && 'caches' in window) {
+      const keys = await caches.keys().catch(() => []);
+      await Promise.all(keys.map((k) => caches.delete(k).catch(() => false)));
+    }
+  } catch {}
+  try {
+    const keysToRemove: string[] = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (
+        k &&
+        (k.startsWith('indoor_player_offline_data_') ||
+          k === 'indoor_media_cloudflare_cache' ||
+          k === 'indoor_cached_rss_headlines' ||
+          k.startsWith('indoor_rss_articles_'))
+      ) {
+        keysToRemove.push(k);
+      }
+    }
+    keysToRemove.forEach((k) => localStorage.removeItem(k));
+  } catch {}
+  if (typeof window !== 'undefined') {
+    window.location.reload();
+  }
+}
+
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const token = getStoredToken();
+  const isLoginRequest = endpoint.split('?')[0] === '/auth/login';
+  const token = isLoginRequest ? null : getStoredToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
     Accept: 'application/json',
@@ -46,21 +92,23 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  try {
-    const cachedRaw = localStorage.getItem('indoor_cached_session');
-    if (cachedRaw) {
-      const parsed = JSON.parse(cachedRaw);
-      if (parsed?.user?.id) {
-        headers['X-Session-User-Id'] = String(parsed.user.id);
+  if (!isLoginRequest) {
+    try {
+      const cachedRaw = localStorage.getItem('indoor_cached_session');
+      if (cachedRaw) {
+        const parsed = JSON.parse(cachedRaw);
+        if (parsed?.user?.id) {
+          headers['X-Session-User-Id'] = String(parsed.user.id);
+        }
+        if (parsed?.user?.email) {
+          headers['X-Session-User-Email'] = String(parsed.user.email);
+        }
       }
-      if (parsed?.user?.email) {
-        headers['X-Session-User-Email'] = String(parsed.user.email);
-      }
-    }
-  } catch {}
+    } catch {}
+  }
 
-  // Always prefer backend server for R2 and system management routes; only route directly to fallback if static host mode is active
-  if (isDecoupledStaticMode && !endpoint.startsWith('/r2/')) {
+  // Always prefer backend server for R2 and system management routes; only route to fallback while static/cooldown is active
+  if (isUsingDecoupledFallback() && !endpoint.startsWith('/r2/')) {
     return (await handleClientFallbackRequest(endpoint, options, token)) as T;
   }
 
@@ -91,12 +139,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     clearTimeout(timeoutTimer);
     contentType = (response.headers.get('content-type') || '').toLowerCase();
 
-    // If server returned HTML (e.g. index.html SPA rewrite because /api route does not exist on Cloudflare Pages)
+    // If server returned HTML (e.g. index.html SPA rewrite on static host or transient 502 proxy page)
     if (contentType.includes('text/html')) {
       if (isUploadEndpoint && !isExplicitStaticHost) {
         throw new Error('Servidor indisponível no momento para receber uploads.');
       }
-      isDecoupledStaticMode = true;
+      // On real server hosts, only use brief fallback cooldown for transient 5xx HTML proxy pages
+      activateTemporaryFallback(response.status >= 500 ? 5000 : 15000);
       return (await handleClientFallbackRequest(endpoint, options, token)) as T;
     }
 
@@ -125,7 +174,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
         response.status === 501 ||
         !contentType.includes('application/json')
       ) {
-        isDecoupledStaticMode = true;
+        activateTemporaryFallback(15000);
       }
       return (await handleClientFallbackRequest(endpoint, options, token)) as T;
     }
@@ -133,17 +182,19 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   }
 
   if (!response || parseFailed) {
-    if (isUploadEndpoint || (!isExplicitStaticHost && !isDecoupledStaticMode)) {
+    if (isUploadEndpoint || (!isExplicitStaticHost && !isUsingDecoupledFallback())) {
       const msg =
         networkError?.name === 'AbortError'
           ? 'Tempo limite excedido durante a operação. Tente novamente.'
           : networkError?.message || 'Erro de comunicação com o servidor.';
       throw new Error(msg);
     }
-    isDecoupledStaticMode = true;
+    activateTemporaryFallback(10000);
     return (await handleClientFallbackRequest(endpoint, options, token)) as T;
   }
 
+  // Successful backend JSON response clears any temporary fallback cooldown immediately
+  decoupledStaticUntil = 0;
   return data as T;
 }
 
@@ -435,6 +486,8 @@ export const api = {
     request<{
       players: Array<
         Pick<Player, 'id' | 'name' | 'code' | 'location' | 'orientation'> & {
+          store_id?: string | null;
+          store_name?: string;
           is_online: boolean;
           last_seen: string;
           expected_interval_seconds?: number;
@@ -442,6 +495,7 @@ export const api = {
         }
       >;
       phrases: CallPhrase[];
+      operator_store?: { id: string; name: string; code?: string } | null;
       expected_interval_seconds?: number;
       heartbeat_timeout_seconds?: number;
       server_time?: string;

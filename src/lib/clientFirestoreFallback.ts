@@ -395,6 +395,8 @@ function mergeCloudAndLocalDb(cloudRaw: any, localRaw: any): any {
     playlists: mergeArrById(cloud.playlists, local.playlists).filter((pl: any) => pl && !deletedPlaylistSet.has(pl.id)),
     media: mergeArrById(cloud.media, local.media),
     rss_feeds: mergeArrById(cloud.rss_feeds, local.rss_feeds),
+    call_phrases: mergeArrById(cloud.call_phrases || [], local.call_phrases || []),
+    player_calls: mergeArrById(cloud.player_calls || [], local.player_calls || []).slice(-500),
     pending_restarts: mergeArrById(cloud.pending_restarts, local.pending_restarts).slice(0, 20),
     deleted_media_ids: Array.from(new Set([...(cloud.deleted_media_ids || []), ...(local.deleted_media_ids || [])])),
     deleted_playlist_ids: deletedPlaylistIds,
@@ -412,7 +414,7 @@ function getLastRestartCommandTimestamp(): number {
   return 0;
 }
 
-async function loadCloudDb(forceRefresh = false): Promise<any> {
+async function loadCloudDb(forceRefresh = false, maxAgeMs = 5000): Promise<any> {
   const localFromStorage = getLatestLocalStorageDb();
   const restartCmdTs = getLastRestartCommandTimestamp();
   const hasNewRestartCmd = restartCmdTs > lastLoadedAt;
@@ -421,7 +423,7 @@ async function loadCloudDb(forceRefresh = false): Promise<any> {
     cachedDb = cachedDb ? mergeCloudAndLocalDb(cachedDb, localFromStorage) : localFromStorage;
   }
 
-  if (cachedDb && (cachedDb.companies?.length || 0) > 0 && !forceRefresh && !hasNewRestartCmd && Date.now() - lastLoadedAt < 5000) {
+  if (cachedDb && (cachedDb.companies?.length || 0) > 0 && !forceRefresh && !hasNewRestartCmd && Date.now() - lastLoadedAt < maxAgeMs) {
     return cachedDb;
   }
 
@@ -624,7 +626,7 @@ export async function handleClientFallbackRequest(
   const shouldForceCloud =
     pathOnly === '/auth/login' ||
     (isPlayerPoll && Date.now() - getLastRestartCommandTimestamp() < 10000);
-  const dbData = await loadCloudDb(shouldForceCloud);
+  const dbData = await loadCloudDb(shouldForceCloud, isPlayerPoll ? 1200 : 5000);
 
   // 1. AUTH LOGIN
   if (pathOnly === '/auth/login' && method === 'POST') {
@@ -2708,18 +2710,42 @@ export async function handleClientFallbackRequest(
 
   if (pathOnly === '/operator/dashboard' && method === 'GET') {
     const now = Date.now();
-    const compPlayers = (dbData.players || []).filter((p: any) => p.company_id === activeCompanyId);
+    const userObj = authCtx?.user;
+    const isOperator = userObj?.role === 'operator';
+    const operatorRecord = isOperator
+      ? (dbData.operators || []).find(
+          (o: any) =>
+            o.user_id === userObj.id ||
+            (userObj.email &&
+              o.email &&
+              String(o.email).toLowerCase() === String(userObj.email).toLowerCase() &&
+              (!activeCompanyId || o.company_id === activeCompanyId))
+        )
+      : undefined;
+    const operatorStoreId = operatorRecord?.store_id || null;
+    const compStores = dbData.company_stores || dbData.stores || [];
+    const operatorStore = operatorStoreId ? compStores.find((s: any) => s.id === operatorStoreId) : undefined;
+
+    const compPlayers = (dbData.players || []).filter((p: any) => {
+      if (activeCompanyId && p.company_id !== activeCompanyId) return false;
+      if (p.status === 'inactive') return false;
+      if (isOperator && operatorStoreId && p.store_id !== operatorStoreId) return false;
+      return true;
+    });
     const compPhrases = (dbData.call_phrases || []).filter((ph: any) => ph.company_id === activeCompanyId);
     return {
       players: compPlayers.map((p: any) => {
         const lastSeenTime = p.last_seen ? new Date(p.last_seen).getTime() : 0;
         const isOnline = Boolean(
-          p.status === 'active' &&
+          p.status !== 'inactive' &&
           lastSeenTime > 0 &&
           now - lastSeenTime <= 45000
         );
+        const store = compStores.find((s: any) => s.id === p.store_id);
         return {
           ...p,
+          store_id: p.store_id || null,
+          store_name: store?.name || undefined,
           is_online: isOnline,
           online: isOnline,
           last_seen: p.last_seen || null,
@@ -2728,20 +2754,67 @@ export async function handleClientFallbackRequest(
         };
       }),
       phrases: compPhrases,
+      operator_store: operatorStore
+        ? { id: operatorStore.id, name: operatorStore.name, code: operatorStore.code }
+        : null,
       server_time: new Date().toISOString(),
     };
   }
 
   if (pathOnly === '/operator/call' && method === 'POST') {
+    const rawTarget = String(body.playerId || body.player_id || '').trim();
+    const rawTargetLower = rawTarget.toLowerCase();
+    if (!rawTarget || !body.phrase) {
+      throw new Error('Selecione o player e a frase da chamada.');
+    }
+    const userObj = authCtx?.user;
+    const isOperator = userObj?.role === 'operator';
+    const isAdmin = userObj?.role === 'admin';
+    const operatorRecord = isOperator
+      ? (dbData.operators || []).find(
+          (o: any) =>
+            o.user_id === userObj.id ||
+            (userObj.email &&
+              o.email &&
+              String(o.email).toLowerCase() === String(userObj.email).toLowerCase() &&
+              (!activeCompanyId || o.company_id === activeCompanyId))
+        )
+      : undefined;
+    const operatorStoreId = operatorRecord?.store_id || null;
+
+    const allowedPool = isAdmin
+      ? dbData.players || []
+      : (dbData.players || []).filter((p: any) => !activeCompanyId || p.company_id === activeCompanyId);
+
+    const player = allowedPool.find(
+      (p: any) =>
+        p.id === rawTarget ||
+        String(p.id || '').toLowerCase() === rawTargetLower ||
+        String(p.code || '').toLowerCase() === rawTargetLower ||
+        (p.access_token && String(p.access_token).toLowerCase() === rawTargetLower)
+    );
+    if (!player) {
+      throw new Error('Player não encontrado para esta empresa.');
+    }
+    if (isOperator && operatorStoreId && player.store_id !== operatorStoreId) {
+      throw new Error('Permissão negada: este operador só pode enviar chamadas para o player da sua unidade/loja.');
+    }
+    if (player.status === 'inactive') {
+      throw new Error('Este player está desativado.');
+    }
+
+    const nowTs = Date.now();
     const newCall = {
-      id: `call-${Date.now()}`,
-      company_id: activeCompanyId,
-      player_id: body.playerId,
-      phrase: body.phrase,
+      id: `call-${nowTs}`,
+      company_id: player.company_id || activeCompanyId,
+      player_id: player.id,
+      operator_id: userObj?.id || '',
+      phrase_id: body.phraseId || null,
+      phrase: String(body.phrase).trim(),
       duration: Number(body.duration) || 10,
       is_priority: !!(body.isPriority || body.is_priority),
-      timestamp: Date.now(),
-      created_at: new Date().toISOString(),
+      timestamp: nowTs,
+      created_at: new Date(nowTs).toISOString(),
     };
     dbData.player_calls = [newCall, ...(dbData.player_calls || []).slice(0, 49)];
     await saveCloudDb(dbData);
@@ -2999,22 +3072,45 @@ export async function handleClientFallbackRequest(
   // PLAYER ACTIVE CALL AND PENDING RESTART POLL
   if (pathOnly === '/player/active-call' && method === 'GET') {
     const qs = new URLSearchParams(endpoint.split('?')[1] || '');
-    const playerId = qs.get('playerId');
-    const code = qs.get('code');
-    const token = qs.get('token');
-    const resolvedPlayer = (dbData.players || []).find(
+    const playerId = qs.get('playerId')?.trim() || null;
+    const code = qs.get('code')?.trim() || null;
+    const tokenParam = qs.get('token')?.trim() || null;
+    const hasExplicitIdentifier = Boolean(playerId || code || tokenParam);
+    let resolvedPlayer = (dbData.players || []).find(
       (p: any) =>
-        (playerId && p.id === playerId) ||
+        (playerId && (p.id === playerId || String(p.id || '').toLowerCase() === playerId.toLowerCase())) ||
         (code && String(p.code || '').toLowerCase() === code.toLowerCase()) ||
-        (token && (p.access_token === token || String(p.code || '').toLowerCase() === token.toLowerCase()))
-    ) || (dbData.players || [])[0];
-    const targetId = resolvedPlayer?.id || playerId;
-
-    const recentCall = (dbData.player_calls || []).find(
-      (c: any) =>
-        (!targetId || c.player_id === targetId) &&
-        Date.now() - Number(c.timestamp || 0) < (Number(c.duration || 10) + 5) * 1000
+        (tokenParam && (p.access_token === tokenParam || String(p.code || '').toLowerCase() === tokenParam.toLowerCase()))
     );
+    if (!resolvedPlayer && !hasExplicitIdentifier) {
+      resolvedPlayer = (dbData.players || [])[0];
+    }
+    const targetId = resolvedPlayer?.id || playerId || undefined;
+    const targetIdLower = targetId ? String(targetId).toLowerCase() : '';
+    const targetCodeLower = (resolvedPlayer?.code || code || '').toLowerCase();
+
+    const getCallTs = (c: any): number => {
+      const numericTs = Number(c?.timestamp || 0);
+      if (numericTs > 0 && Number.isFinite(numericTs)) return numericTs;
+      const parsed = c?.created_at ? new Date(c.created_at).getTime() : 0;
+      return Number.isFinite(parsed) ? parsed : 0;
+    };
+
+    const nowMs = Date.now();
+    const recentCall = (targetIdLower || targetCodeLower)
+      ? [...(dbData.player_calls || [])]
+          .filter((c: any) => {
+            const cPid = String(c?.player_id || '').trim().toLowerCase();
+            if (!cPid) return false;
+            const matchesPlayer =
+              (targetIdLower && cPid === targetIdLower) ||
+              (targetCodeLower && cPid === targetCodeLower);
+            if (!matchesPlayer) return false;
+            const ts = getCallTs(c);
+            return ts > 0 && nowMs - ts < (Number(c.duration || 10) + 5) * 1000;
+          })
+          .sort((a: any, b: any) => getCallTs(b) - getCallTs(a))[0] || null
+      : null;
 
     const compPlaylists = (dbData.playlists || []).filter((pl: any) => pl.company_id === resolvedPlayer?.company_id);
     const activePlaylist =

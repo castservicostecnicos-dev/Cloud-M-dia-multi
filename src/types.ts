@@ -258,6 +258,7 @@ export interface PlayerCall {
   phrase: string;
   duration: number;
   is_priority?: boolean;
+  timestamp?: number;
   created_at: string;
 }
 

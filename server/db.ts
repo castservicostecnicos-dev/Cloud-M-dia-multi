@@ -541,6 +541,7 @@ export interface PlayerCall {
   phrase: string;
   duration: number;
   is_priority?: boolean;
+  timestamp?: number;
   created_at: string;
 }
 
@@ -1255,6 +1256,8 @@ class DatabaseStore {
             active: m.active !== false,
           })),
           rss_feeds: this.mergeById(cloudData.rss_feeds || [], localData.rss_feeds || []),
+          call_phrases: this.mergeById(cloudData.call_phrases || [], localData.call_phrases || []),
+          player_calls: this.mergeById(cloudData.player_calls || [], localData.player_calls || []).slice(-500),
           sessions: Array.from(sessionMap.values()).slice(-200),
           proof_of_play_logs: this.mergeById(cloudData.proof_of_play_logs || [], localData.proof_of_play_logs || []).slice(-5000),
           deleted_media_ids: combinedDeletedIds,

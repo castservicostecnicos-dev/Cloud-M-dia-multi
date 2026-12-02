@@ -27,7 +27,7 @@ import {
   Sparkles,
   Radio,
 } from 'lucide-react';
-import { api, getStoredToken, API_BASE_URL } from '../lib/api';
+import { api, getStoredToken, API_BASE_URL, clearAppCachesAndReload } from '../lib/api';
 import { playCallChime, playCallAlert, stopCallAlert, unlockAudio } from '../lib/audio';
 import { PlayerOrientation, WeatherData } from '../types';
 import { WeatherClockMedia } from '../components/WeatherClockMedia';
@@ -182,9 +182,13 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showControls, setShowControls] = useState(false);
   const [restartNotification, setRestartNotification] = useState<{ message: string; timestamp: number } | null>(null);
+  const [retryAttempt, setRetryAttempt] = useState<number>(0);
+  const [isClearingCache, setIsClearingCache] = useState<boolean>(false);
 
   const dataRef = useRef<CurrentPlayerData | null>(null);
   const syncVersionRef = useRef<string>('');
+  const isFetchingRef = useRef<boolean>(false);
+  const latestPlayerIdsRef = useRef<{ id?: string; code?: string; token?: string }>({});
   const handledRestartKeysRef = useRef<Set<string>>(new Set());
   const autoplayMutedRef = useRef<boolean>(false);
   const activeSlideKeyRef = useRef<string>('');
@@ -379,9 +383,18 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
           if (hasCaches && imageCache && item.type === 'image') {
             const matched = await imageCache.match(assetUrl);
             if (!matched) {
-              const response = await fetch(assetUrl, { mode: 'cors' });
-              if (response && response.ok && response.status === 200) {
-                await imageCache.put(assetUrl, response.clone());
+              const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+              const fetchTimeout = controller ? setTimeout(() => controller.abort(), 10000) : null;
+              try {
+                const response = await fetch(assetUrl, {
+                  mode: 'cors',
+                  signal: controller?.signal,
+                });
+                if (response && response.ok && response.status === 200) {
+                  await imageCache.put(assetUrl, response.clone());
+                }
+              } finally {
+                if (fetchTimeout) clearTimeout(fetchTimeout);
               }
             }
           }
@@ -432,30 +445,48 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
 
   // Fetch player configuration with robust offline fallback & zero-flicker silent updates
   const loadPlayerData = async (options?: { silent?: boolean; explicitRestart?: boolean }) => {
-    const isSilent = Boolean(options?.silent && dataRef.current);
+    if (isFetchingRef.current && !options?.explicitRestart) {
+      return;
+    }
+
+    const isSilent = Boolean(options?.silent);
+    const hasExplicitTarget = Boolean(overridePlayerToken || overridePlayerCode);
     const effectiveKey = overridePlayerToken || overridePlayerCode || 'default';
     const offlineCacheKey = `indoor_player_offline_data_${effectiveKey}`;
 
-    const getAnyCachedData = (): CurrentPlayerData | null => {
+    const getMatchingCachedData = (): CurrentPlayerData | null => {
       try {
-        const specific = localStorage.getItem(offlineCacheKey);
-        if (specific) return JSON.parse(specific);
-        for (let i = 0; i < localStorage.length; i++) {
-          const key = localStorage.key(i);
-          if (key && key.startsWith('indoor_player_offline_data_')) {
-            const val = localStorage.getItem(key);
-            if (val) return JSON.parse(val);
+        const candidates = [
+          offlineCacheKey,
+          ...(overridePlayerCode ? [`indoor_player_offline_data_${overridePlayerCode}`, `indoor_player_offline_data_${overridePlayerCode.toUpperCase()}`] : []),
+        ];
+        for (const key of candidates) {
+          const val = localStorage.getItem(key);
+          if (val) return JSON.parse(val);
+        }
+        if (!hasExplicitTarget) {
+          const def = localStorage.getItem('indoor_player_offline_data_default');
+          if (def) return JSON.parse(def);
+          for (let i = 0; i < localStorage.length; i++) {
+            const key = localStorage.key(i);
+            if (key && key.startsWith('indoor_player_offline_data_')) {
+              const val = localStorage.getItem(key);
+              if (val) return JSON.parse(val);
+            }
           }
         }
       } catch {}
       return null;
     };
 
+    isFetchingRef.current = true;
     try {
-      if (!isSilent) {
+      if (!isSilent && !dataRef.current) {
         setLoading(true);
       }
-      setError(null);
+      if (!isSilent) {
+        setError(null);
+      }
 
       let res: CurrentPlayerData | null = null;
       try {
@@ -463,12 +494,16 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
         if (res) {
           try {
             localStorage.setItem(offlineCacheKey, JSON.stringify(res));
-            localStorage.setItem('indoor_player_offline_data_default', JSON.stringify(res));
+            if (!hasExplicitTarget) {
+              localStorage.setItem('indoor_player_offline_data_default', JSON.stringify(res));
+            }
             if (res.player?.code) {
               localStorage.setItem(`indoor_player_offline_data_${res.player.code}`, JSON.stringify(res));
             }
           } catch (e) {}
           setIsOfflinePlayback(false);
+          setError(null);
+          setRetryAttempt(0);
         }
       } catch (netErr: any) {
         if (dataRef.current) {
@@ -476,11 +511,12 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
           return;
         }
         // Fallback to local storage if network request fails or device is offline
-        const localCached = getAnyCachedData();
+        const localCached = getMatchingCachedData();
         if (localCached) {
           console.log('Utilizando playlist do cache local offline para reprodução contínua.');
           res = localCached;
           setIsOfflinePlayback(true);
+          setError(null);
         } else {
           throw netErr;
         }
@@ -497,6 +533,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
         syncVersionRef.current = nextFingerprint;
         dataRef.current = res;
         setData(res);
+        setError(null);
 
         if (res.player?.orientation) {
           setOrientation(res.player.orientation);
@@ -524,7 +561,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
     } catch (err: any) {
       if (dataRef.current) return;
       // Check again if local cache can rescue the screen
-      const localCached = getAnyCachedData();
+      const localCached = getMatchingCachedData();
       if (localCached) {
         try {
           dataRef.current = localCached;
@@ -536,11 +573,11 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
           return;
         } catch (e) {}
       }
+      setRetryAttempt((prev) => prev + 1);
       setError(err.message || 'Erro ao carregar dados do reprodutor.');
     } finally {
-      if (!isSilent) {
-        setLoading(false);
-      }
+      isFetchingRef.current = false;
+      setLoading(false);
     }
   };
 
@@ -560,7 +597,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
     loadPlayerData();
   }, [overridePlayerCode, overridePlayerToken]);
 
-  // Silent background sync every 4s so playlist/duration changes apply even if SSE or events were missed
+  // Silent background sync every 4s (also quietly retries connection if initial load failed without flickering)
   useEffect(() => {
     const interval = setInterval(() => {
       if (typeof navigator === 'undefined' || navigator.onLine) {
@@ -578,6 +615,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
 
     const playerCode = playerRecord?.code || overridePlayerCode;
     const playerToken = playerRecord?.access_token || overridePlayerToken;
+
+    latestPlayerIdsRef.current = { id: playerId, code: playerCode, token: playerToken };
 
     const sendBeat = () => {
       if (typeof navigator !== 'undefined' && navigator.onLine) {
@@ -599,7 +638,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
       }
     };
 
-    const markOffline = () => {
+    const markOfflineOnUnload = () => {
       try {
         api.sendPlayerOffline(playerId, playerCode, playerToken).catch(() => {});
         const url = `${API_BASE_URL}/player/offline`;
@@ -620,18 +659,27 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
 
     window.addEventListener('online', handleOnline);
     document.addEventListener('visibilitychange', handleVisibility);
-    window.addEventListener('beforeunload', markOffline);
-    window.addEventListener('pagehide', markOffline);
+    window.addEventListener('beforeunload', markOfflineOnUnload);
+    window.addEventListener('pagehide', markOfflineOnUnload);
 
     return () => {
       clearInterval(interval);
       window.removeEventListener('online', handleOnline);
       document.removeEventListener('visibilitychange', handleVisibility);
-      window.removeEventListener('beforeunload', markOffline);
-      window.removeEventListener('pagehide', markOffline);
-      markOffline();
+      window.removeEventListener('beforeunload', markOfflineOnUnload);
+      window.removeEventListener('pagehide', markOfflineOnUnload);
     };
   }, [data?.player?.id, data?.player?.code, overridePlayerCode, overridePlayerToken]);
+
+  // Notify offline only when PlayerView actually unmounts
+  useEffect(() => {
+    return () => {
+      const { id, code, token } = latestPlayerIdsRef.current;
+      if (id || code) {
+        api.sendPlayerOffline(id || code!, code, token).catch(() => {});
+      }
+    };
+  }, []);
 
   // Reference to avoid duplicate triggers of the same call ID
   const lastCallIdRef = useRef<string>('');
@@ -648,13 +696,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
     const isPriority = Boolean(callItem.is_priority ?? callItem.isPriority);
     const duration = Number(callItem.duration) || 10;
 
-    // Disparar Chime Melódico + Voz Sintetizada (Speech Synthesis em Português)
-    unlockAudio();
-    playCallAlert(phrase, isPriority, {
-      onSpeechStart: () => setIsSpeakingCall(true),
-      onSpeechEnd: () => setIsSpeakingCall(false),
-    });
-
+    // Exibir banner visual da chamada imediatamente antes de disparar áudio/TTS
     setActiveCall({
       id: callId,
       phrase,
@@ -663,6 +705,17 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
       timestamp: Date.now(),
     });
     setCallRemaining(duration);
+
+    // Disparar Chime Melódico + Voz Sintetizada (Speech Synthesis em Português)
+    try {
+      unlockAudio();
+      playCallAlert(phrase, isPriority, {
+        onSpeechStart: () => setIsSpeakingCall(true),
+        onSpeechEnd: () => setIsSpeakingCall(false),
+      });
+    } catch (audioErr) {
+      console.warn('Falha ao reproduzir áudio da chamada (exibição visual mantida):', audioErr);
+    }
   };
 
   // Handle remote restart / playlist reload command sent from dashboard (no 2s drop window!)
@@ -701,7 +754,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
     }
   };
 
-  // 1. Real-time SSE Connection for instantaneous calls and playlist updates
+  // 1. Real-time SSE Connection with auto-reconnect watchdog for long-running devices
   useEffect(() => {
     const token = overridePlayerToken || data?.player?.access_token || getStoredToken();
     const playerId = data?.player?.id;
@@ -715,48 +768,96 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
     if (companyId) params.append('companyId', companyId);
 
     const sseUrl = `${API_BASE_URL}/realtime/stream?${params.toString()}`;
-    const eventSource = new EventSource(sseUrl);
+    let eventSource: EventSource | null = null;
+    let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+    let lastEventAt = Date.now();
+    let disposed = false;
 
-    eventSource.onmessage = (event) => {
+    const connectSSE = () => {
+      if (disposed) return;
       try {
-        const payload = JSON.parse(event.data);
-        if (payload.type === 'CALL_EVENT') {
-          const callData = payload.call || payload.data;
-          if (callData) {
-            const matchesPlayer = !playerId || !callData.player_id || callData.player_id === playerId;
-            if (matchesPlayer) {
-              triggerCallOnScreen(callData);
+        eventSource?.close();
+      } catch {}
+
+      lastEventAt = Date.now();
+      const es = new EventSource(sseUrl);
+      eventSource = es;
+
+      es.onopen = () => {
+        lastEventAt = Date.now();
+      };
+
+      es.onmessage = (event) => {
+        lastEventAt = Date.now();
+        try {
+          const payload = JSON.parse(event.data);
+          if (payload.type === 'CALL_EVENT') {
+            const callData = payload.call || payload.data;
+            if (callData) {
+              const callTarget = String(callData.player_id || '').trim().toLowerCase();
+              const myId = String(playerId || '').trim().toLowerCase();
+              const myCode = String(playerCode || '').trim().toLowerCase();
+              const matchesPlayer =
+                !callTarget ||
+                (!myId && !myCode) ||
+                (myId && callTarget === myId) ||
+                (myCode && callTarget === myCode);
+              if (matchesPlayer) {
+                triggerCallOnScreen(callData);
+              }
+            }
+          } else if (payload.type === 'RELOAD_PLAYLIST' || payload.type === 'RESTART_PLAYER' || payload.type === 'MEDIA_CHANGED') {
+            const currentPlaylistId = dataRef.current?.playlist?.id;
+            const matchesPlayer =
+              !payload.playerId ||
+              !playerId ||
+              payload.playerId === playerId ||
+              payload.playerId === playerCode;
+
+            const matchesPlaylist =
+              payload.playlistId && currentPlaylistId && payload.playlistId === currentPlaylistId;
+
+            const matchesCompany =
+              payload.companyId && companyId && payload.companyId === companyId;
+
+            if (matchesPlayer || matchesPlaylist || matchesCompany || payload.type === 'MEDIA_CHANGED') {
+              handleRestartCommand(payload);
             }
           }
-        } else if (payload.type === 'RELOAD_PLAYLIST' || payload.type === 'RESTART_PLAYER' || payload.type === 'MEDIA_CHANGED') {
-          const currentPlaylistId = dataRef.current?.playlist?.id;
-          const matchesPlayer =
-            !payload.playerId ||
-            !playerId ||
-            payload.playerId === playerId ||
-            payload.playerId === playerCode;
-
-          const matchesPlaylist =
-            payload.playlistId && currentPlaylistId && payload.playlistId === currentPlaylistId;
-
-          const matchesCompany =
-            payload.companyId && companyId && payload.companyId === companyId;
-
-          if (matchesPlayer || matchesPlaylist || matchesCompany || payload.type === 'MEDIA_CHANGED') {
-            handleRestartCommand(payload);
-          }
+        } catch (err) {
+          console.error('Failed to parse SSE event:', err);
         }
-      } catch (err) {
-        console.error('Failed to parse SSE event:', err);
-      }
+      };
+
+      es.onerror = () => {
+        if (disposed) return;
+        // If browser closed EventSource permanently (readyState === 2), force clean reconnect
+        if (es.readyState === EventSource.CLOSED && !reconnectTimer) {
+          reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connectSSE();
+          }, 3000);
+        }
+      };
     };
 
-    eventSource.onerror = () => {
-      // EventSource auto-reconnects automatically
-    };
+    connectSSE();
+
+    // Watchdog: reconnect if connection closed or silent > 60s
+    const watchdogInterval = setInterval(() => {
+      if (disposed || !eventSource) return;
+      if (eventSource.readyState === EventSource.CLOSED || Date.now() - lastEventAt > 60000) {
+        connectSSE();
+      }
+    }, 15000);
 
     return () => {
-      eventSource.close();
+      disposed = true;
+      clearInterval(watchdogInterval);
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      try {
+        eventSource?.close();
+      } catch {}
     };
   }, [data?.player?.id, data?.player?.code, data?.company?.id, overridePlayerCode, overridePlayerToken]);
 
@@ -768,7 +869,6 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
     if (!targetPlayerId && !targetCode && !targetToken) return;
 
     const checkActiveCall = async () => {
-      if (!navigator.onLine) return;
       try {
         const res: any = await api.getActiveCall(targetPlayerId, targetCode, targetToken, dataRef.current?.company?.id);
         if (res?.activeCall) {
@@ -794,6 +894,15 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
   // 3. Local BroadcastChannel & Storage Event Sync (Instant 0ms multi-tab synchronization)
   useEffect(() => {
     const targetPlayerId = data?.player?.id;
+    const targetPlayerCode = overridePlayerCode || data?.player?.code;
+    const myIdLower = String(targetPlayerId || '').trim().toLowerCase();
+    const myCodeLower = String(targetPlayerCode || '').trim().toLowerCase();
+
+    const matchesCallPlayer = (call: any) => {
+      const callTarget = String(call?.player_id || '').trim().toLowerCase();
+      if (!callTarget || (!myIdLower && !myCodeLower)) return true;
+      return Boolean((myIdLower && callTarget === myIdLower) || (myCodeLower && callTarget === myCodeLower));
+    };
 
     let bc: BroadcastChannel | null = null;
     try {
@@ -802,8 +911,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
         bc.onmessage = (evt) => {
           if (evt.data?.type === 'CALL_EVENT' && evt.data?.call) {
             const call = evt.data.call;
-            const matches = !targetPlayerId || !call.player_id || call.player_id === targetPlayerId;
-            if (matches) {
+            if (matchesCallPlayer(call)) {
               try {
                 bc?.postMessage({ type: 'CALL_ACK', callId: call.id });
               } catch {}
@@ -811,9 +919,10 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
             }
           } else if (evt.data?.type === 'RELOAD_PLAYLIST' || evt.data?.type === 'RESTART_PLAYER' || evt.data?.type === 'MEDIA_CHANGED') {
             const matchesPlayer =
-              !targetPlayerId ||
+              (!myIdLower && !myCodeLower) ||
               !evt.data.playerId ||
-              evt.data.playerId === targetPlayerId;
+              String(evt.data.playerId).toLowerCase() === myIdLower ||
+              String(evt.data.playerId).toLowerCase() === myCodeLower;
             const matchesPlaylist =
               !evt.data.playlistId ||
               !dataRef.current?.playlist?.id ||
@@ -830,12 +939,8 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
       if (evt.key === 'indoor_last_call' && evt.newValue) {
         try {
           const parsed = JSON.parse(evt.newValue);
-          if (parsed?.call) {
-            const call = parsed.call;
-            const matches = !targetPlayerId || !call.player_id || call.player_id === targetPlayerId;
-            if (matches) {
-              triggerCallOnScreen(call);
-            }
+          if (parsed?.call && matchesCallPlayer(parsed.call)) {
+            triggerCallOnScreen(parsed.call);
           }
         } catch {}
       } else if (evt.key === 'indoor_player_restart_cmd' && evt.newValue) {
@@ -852,7 +957,7 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
       bc?.close();
       window.removeEventListener('storage', handleStorage);
     };
-  }, [data?.player?.id]);
+  }, [data?.player?.id, data?.player?.code, overridePlayerCode]);
 
   // Call timer countdown
   useEffect(() => {
@@ -1084,19 +1189,52 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
   if (error || !data) {
     return (
       <div className="flex h-screen w-screen items-center justify-center bg-slate-950 p-6 text-slate-200">
-        <div className="max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-8 text-center shadow-2xl">
+        <div className="w-full max-w-md rounded-2xl border border-slate-800 bg-slate-900 p-7 text-center shadow-2xl">
           <AlertTriangle className="mx-auto h-12 w-12 text-amber-500" />
           <h2 className="mt-4 text-xl font-bold text-white">Falha ao Conectar Player</h2>
-          <p className="mt-2 text-sm text-slate-400">{error || 'Player não encontrado ou inativo.'}</p>
-          <div className="mt-6 flex justify-center gap-3">
+          <p className="mt-2 text-sm text-slate-300">{error || 'Player não encontrado ou inativo.'}</p>
+
+          <div className="mt-4 rounded-xl border border-slate-800 bg-slate-950/80 px-4 py-3 text-left text-xs text-slate-400 space-y-1">
+            <div className="flex items-center justify-between">
+              <span>Player:</span>
+              <span className="font-mono font-bold text-blue-400">{overridePlayerCode || 'Automático'}</span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Rede do dispositivo:</span>
+              <span className={`font-semibold ${isOnline ? 'text-emerald-400' : 'text-amber-400'}`}>
+                {isOnline ? 'Online' : 'Offline'}
+              </span>
+            </div>
+            <div className="flex items-center justify-between">
+              <span>Reconexão automática:</span>
+              <span className="font-mono text-slate-300">
+                {retryAttempt > 0 ? `Tentativa #${retryAttempt}` : 'Ativa (a cada 4s)'}
+              </span>
+            </div>
+          </div>
+
+          <div className="mt-6 flex flex-wrap justify-center gap-2.5">
             <button
+              type="button"
               onClick={() => loadPlayerData()}
               className="rounded-lg bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 cursor-pointer"
             >
               Tentar Novamente
             </button>
+            <button
+              type="button"
+              disabled={isClearingCache}
+              onClick={() => {
+                setIsClearingCache(true);
+                clearAppCachesAndReload();
+              }}
+              className="rounded-lg border border-amber-700/70 bg-amber-950/60 px-4 py-2 text-xs font-semibold text-amber-300 hover:bg-amber-900/60 cursor-pointer disabled:opacity-50"
+            >
+              {isClearingCache ? 'Limpando...' : 'Limpar Cache e Reconectar'}
+            </button>
             {onExit && (
               <button
+                type="button"
                 onClick={onExit}
                 className="rounded-lg border border-slate-700 bg-slate-800 px-4 py-2 text-xs font-semibold text-slate-300 hover:bg-slate-700 cursor-pointer"
               >
@@ -1192,9 +1330,44 @@ export const PlayerView: React.FC<PlayerViewProps> = ({ onExit, overridePlayerCo
         {/* 1. MÍDIA ATUAL (IMAGEM OU VÍDEO COM TRANSIÇÕES E VOLUME) - TELA COMPLETA */}
         <div className="relative w-full h-full overflow-hidden bg-black flex items-center justify-center">
           {effectiveItems.length === 0 ? (
-            <div className="text-center p-8 text-slate-500 max-w-md">
-              <p className="text-xl font-bold text-slate-400">Sem mídias ativas nesta janela de horário</p>
-              <p className="text-xs text-slate-600 mt-2">Os itens da playlist estão configurados para outros dias ou faixas de horário.</p>
+            <div className="flex flex-col items-center justify-center text-center p-8 max-w-lg text-slate-200">
+              <div className="inline-flex items-center gap-2 rounded-full border border-emerald-500/40 bg-emerald-950/70 px-4 py-1.5 text-xs font-bold uppercase tracking-wider text-emerald-300 mb-5">
+                <span className="h-2 w-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span>Player Conectado • {data.player.code}</span>
+              </div>
+              <div className="text-5xl sm:text-6xl font-black text-white tracking-tight font-mono mb-2">
+                {currentTime}
+              </div>
+              <p className="text-xs font-semibold uppercase tracking-wider text-slate-400 mb-6 capitalize">
+                {currentDate} • {data.company?.name}
+              </p>
+              {allItems.length === 0 ? (
+                <>
+                  <p className="text-lg sm:text-xl font-bold text-white">
+                    Playlist sem mídias cadastradas
+                  </p>
+                  <p className="text-xs sm:text-sm text-slate-400 mt-2 leading-relaxed">
+                    O player <span className="font-mono text-blue-400">{data.player.code}</span> está conectado
+                    {data.playlist?.name ? (
+                      <> à playlist <span className="font-semibold text-slate-200">"{data.playlist.name}"</span></>
+                    ) : null}
+                    , mas ainda não há fotos, vídeos ou widgets adicionados nela. Adicione mídias no painel da empresa para iniciar a exibição automática.
+                  </p>
+                </>
+              ) : (
+                <>
+                  <p className="text-lg sm:text-xl font-bold text-white">
+                    Sem mídias ativas nesta janela de horário
+                  </p>
+                  <p className="text-xs sm:text-sm text-slate-400 mt-2 leading-relaxed">
+                    Os itens da playlist estão configurados para outros dias ou faixas de horário. As chamadas em tempo real continuam ativas.
+                  </p>
+                </>
+              )}
+              <div className="mt-5 inline-flex items-center gap-2 rounded-lg border border-slate-800 bg-slate-900/90 px-3.5 py-2 text-[11px] font-medium text-slate-400">
+                <Radio className="h-3.5 w-3.5 text-blue-400" />
+                <span>Sincronização e chamadas de operador em tempo real ativas</span>
+              </div>
             </div>
           ) : currentMedia?.type === 'weather_clock' ? (
             <div className={`w-full h-full ${getTransitionClass()}`}>

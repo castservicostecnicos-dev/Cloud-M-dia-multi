@@ -25,7 +25,7 @@ async function startServer() {
     cors({
       origin: '*',
       methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      allowedHeaders: ['Content-Type', 'Authorization', 'X-Session-User-Id', 'X-Session-User-Email'],
       exposedHeaders: ['Content-Disposition'],
     })
   );

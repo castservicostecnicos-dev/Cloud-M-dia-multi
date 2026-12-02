@@ -54,17 +54,58 @@ function openMediaDB(): Promise<IDBDatabase> {
       return reject(new Error('IndexedDB não suportado neste ambiente.'));
     }
 
-    const request = indexedDB.open(DB_NAME, DB_VERSION);
-
-    request.onupgradeneeded = (event: any) => {
-      const db = event.target.result as IDBDatabase;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+    let settled = false;
+    const timeoutId = setTimeout(() => {
+      if (!settled) {
+        settled = true;
+        reject(new Error('Tempo limite ao abrir IndexedDB local.'));
       }
-    };
+    }, 2500);
 
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
+    try {
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+
+      request.onupgradeneeded = (event: any) => {
+        const db = event.target.result as IDBDatabase;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME, { keyPath: 'id' });
+        }
+      };
+
+      request.onsuccess = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeoutId);
+          resolve(request.result);
+        } else {
+          try {
+            request.result.close();
+          } catch {}
+        }
+      };
+
+      request.onerror = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeoutId);
+          reject(request.error || new Error('Erro ao abrir IndexedDB.'));
+        }
+      };
+
+      request.onblocked = () => {
+        if (!settled) {
+          settled = true;
+          clearTimeout(timeoutId);
+          reject(new Error('IndexedDB bloqueado por outra instância.'));
+        }
+      };
+    } catch (err) {
+      if (!settled) {
+        settled = true;
+        clearTimeout(timeoutId);
+        reject(err);
+      }
+    }
   });
 }
 
@@ -230,9 +271,15 @@ export async function fetchMediaBinaryFromFirestoreCloud(keyOrIdOrMedia: any): P
       let foundMeta: any = null;
       let matchedKey: string | null = null;
 
+      const getDocWithTimeout = (ref: ReturnType<typeof doc>, ms = 4000) =>
+        Promise.race([
+          getDoc(ref),
+          new Promise<never>((_, reject) => setTimeout(() => reject(new Error('Firestore media read timeout')), ms)),
+        ]);
+
       for (const candidate of candidates) {
         try {
-          const metaSnap = await getDoc(doc(fs, 'app_data', `mmeta_${candidate}`));
+          const metaSnap = await getDocWithTimeout(doc(fs, 'app_data', `mmeta_${candidate}`));
           if (metaSnap.exists()) {
             const raw = metaSnap.data()?.data;
             if (raw) {
@@ -256,7 +303,7 @@ export async function fetchMediaBinaryFromFirestoreCloud(keyOrIdOrMedia: any): P
 
       const parts: string[] = [];
       for (let i = 0; i < totalChunks; i++) {
-        const chunkSnap = await getDoc(doc(fs, 'app_data', `mbin_${matchedKey}_${i}`));
+        const chunkSnap = await getDocWithTimeout(doc(fs, 'app_data', `mbin_${matchedKey}_${i}`));
         if (!chunkSnap.exists()) return null;
         parts.push(chunkSnap.data()?.data || '');
       }

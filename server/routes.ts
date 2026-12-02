@@ -333,7 +333,9 @@ apiRouter.get('/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
     company = data.companies.find((c) => c.id === user.company_id);
   }
   if (user.role === 'player') {
-    player = data.players.find((p) => p.user_id === user.id);
+    player =
+      (req.session?.playerId ? data.players.find((p) => p.id === req.session!.playerId) : undefined) ||
+      data.players.find((p) => p.user_id === user.id);
   }
 
   res.json({
@@ -3889,20 +3891,34 @@ apiRouter.get('/rss/proxy', async (req, res) => {
 // ----------------------------------------------------
 // 4. OPERADOR
 // ----------------------------------------------------
+function resolveOperatorRecord(data: ReturnType<typeof db.getData>, user: User) {
+  return data.operators.find(
+    (o) =>
+      o.user_id === user.id ||
+      (user.email &&
+        o.email &&
+        o.email.toLowerCase() === user.email.toLowerCase() &&
+        (!user.company_id || o.company_id === user.company_id))
+  );
+}
+
 apiRouter.get('/operator/dashboard', requireAuth, requireRole('operator', 'company', 'admin'), (req: AuthenticatedRequest, res) => {
   const data = db.getData();
   const companyId = req.user!.company_id || data.companies.find((c) => c.status === 'active')?.id || '';
   const now = Date.now();
 
-  const operatorRecord = data.operators.find((o) => o.user_id === req.user!.id);
+  const operatorRecord = req.user!.role === 'operator' ? resolveOperatorRecord(data, req.user!) : undefined;
   const operatorStoreId = operatorRecord?.store_id || null;
+  const operatorStore = operatorStoreId
+    ? (data.company_stores || []).find((s) => s.id === operatorStoreId)
+    : undefined;
 
   const players = data.players
     .filter((p) => {
       if (companyId && p.company_id !== companyId) return false;
       if (p.status !== 'active') return false;
-      // If the operator is assigned to a specific store, show players from that store (or unassigned players)
-      if (operatorStoreId && p.store_id && p.store_id !== operatorStoreId) return false;
+      // Strict store isolation: if operator is assigned to a specific store, only allow players from that exact store
+      if (req.user!.role === 'operator' && operatorStoreId && p.store_id !== operatorStoreId) return false;
       return true;
     })
     .map((p) => {
@@ -3929,6 +3945,9 @@ apiRouter.get('/operator/dashboard', requireAuth, requireRole('operator', 'compa
   res.json({
     players,
     phrases,
+    operator_store: operatorStore
+      ? { id: operatorStore.id, name: operatorStore.name, code: operatorStore.code }
+      : null,
     expected_interval_seconds: 20,
     heartbeat_timeout_seconds: 45,
     server_time: new Date(now).toISOString(),
@@ -4004,7 +4023,7 @@ apiRouter.delete('/operator/phrases/:id', requireAuth, requireRole('operator', '
 });
 
 // Trigger Call
-apiRouter.post('/operator/call', requireAuth, (req: AuthenticatedRequest, res) => {
+apiRouter.post('/operator/call', requireAuth, async (req: AuthenticatedRequest, res) => {
   const user = req.user!;
   if (user.role !== 'operator' && user.role !== 'company' && user.role !== 'admin') {
     return res.status(403).json({ error: 'Permissão negada. Apenas operador, empresa ou administrador podem realizar chamadas.' });
@@ -4021,50 +4040,44 @@ apiRouter.post('/operator/call', requireAuth, (req: AuthenticatedRequest, res) =
   const rawTarget = String(playerId).trim();
   const rawTargetLower = rawTarget.toLowerCase();
 
-  // Robust lookup: match by ID, Code, or Access Token
-  let player = data.players.find(
+  const operatorRecord = user.role === 'operator' ? resolveOperatorRecord(data, user) : undefined;
+  const operatorStoreId = operatorRecord?.store_id || null;
+
+  // Strict lookup within authorized company scope (NEVER fall back silently to players[0])
+  const allowedPool =
+    user.role === 'admin'
+      ? data.players
+      : data.players.filter((p) => !user.company_id || p.company_id === user.company_id);
+
+  const player = allowedPool.find(
     (p) =>
-      (p.id === rawTarget ||
-       p.code.toLowerCase() === rawTargetLower ||
-       (p.access_token && p.access_token.toLowerCase() === rawTargetLower)) &&
-      (user.role === 'admin' || !user.company_id || p.company_id === user.company_id)
+      p.id === rawTarget ||
+      p.id.toLowerCase() === rawTargetLower ||
+      p.code.toLowerCase() === rawTargetLower ||
+      (p.access_token && p.access_token.toLowerCase() === rawTargetLower)
   );
 
-  // If not matched strictly with company filter, check within user's company
-  if (!player && user.company_id) {
-    const companyPlayers = data.players.filter((p) => p.company_id === user.company_id);
-    player = companyPlayers.find(
-      (p) =>
-        p.id === rawTarget ||
-        p.code.toLowerCase() === rawTargetLower ||
-        (p.access_token && p.access_token.toLowerCase() === rawTargetLower)
-    ) || companyPlayers.find((p) => p.status === 'active') || companyPlayers[0];
+  if (!player) {
+    return res.status(404).json({ error: 'Player não encontrado ou não pertence à sua empresa.' });
   }
 
-  // Fallback for admin or single player deployments
-  if (!player) {
-    player = data.players.find(
-      (p) =>
-        p.id === rawTarget ||
-        p.code.toLowerCase() === rawTargetLower ||
-        (p.access_token && p.access_token.toLowerCase() === rawTargetLower)
-    ) || data.players.find((p) => p.status === 'active') || data.players[0];
-  }
-
-  if (!player) {
-    return res.status(404).json({ error: 'Player não encontrado.' });
+  if (user.role === 'operator' && operatorStoreId && player.store_id !== operatorStoreId) {
+    return res.status(403).json({
+      error: 'Permissão negada: este operador só pode enviar chamadas para o player da sua unidade/loja.',
+    });
   }
 
   if (player.status !== 'active') {
     return res.status(400).json({ error: 'Este player está desativado.' });
   }
 
-  const now = new Date().toISOString();
+  const nowTs = Date.now();
+  const now = new Date(nowTs).toISOString();
   const callDuration = Number(duration) || 10;
   const isCallPriority = Boolean(isPriority || is_priority);
 
   const newCall: PlayerCall = {
-    id: `call-${Date.now()}`,
+    id: `call-${nowTs}`,
     company_id: player.company_id,
     player_id: player.id,
     operator_id: req.user!.id,
@@ -4072,6 +4085,7 @@ apiRouter.post('/operator/call', requireAuth, (req: AuthenticatedRequest, res) =
     phrase: String(phrase).trim(),
     duration: callDuration,
     is_priority: isCallPriority,
+    timestamp: nowTs,
     created_at: now,
   };
 
@@ -4083,6 +4097,12 @@ apiRouter.post('/operator/call', requireAuth, (req: AuthenticatedRequest, res) =
 
   // Instant real-time transmission via SSE
   const delivered = realtimeHub.sendCallToPlayer(newCall);
+
+  // Best-effort quick cloud sync (bounded so response never stalls)
+  await Promise.race([
+    db.syncToFirestoreNow(),
+    new Promise((resolve) => setTimeout(resolve, 800)),
+  ]).catch(() => false);
 
   res.status(201).json({
     message: 'Chamada enviada com sucesso.',
@@ -4109,6 +4129,15 @@ apiRouter.get('/player/current', async (req: AuthenticatedRequest, res) => {
       session = foundSession;
       const data = db.getData();
       user = data.users.find((u) => u.id === session!.userId);
+    } else {
+      const headerUserId = typeof req.headers['x-session-user-id'] === 'string' ? req.headers['x-session-user-id'].trim() : '';
+      const headerUserEmail = typeof req.headers['x-session-user-email'] === 'string' ? req.headers['x-session-user-email'].trim().toLowerCase() : '';
+      const allUsers = db.getData().users;
+      user = headerUserId
+        ? allUsers.find((u) => u.id === headerUserId && u.active)
+        : headerUserEmail
+          ? allUsers.find((u) => u.email.toLowerCase() === headerUserEmail && u.active)
+          : undefined;
     }
   }
 
@@ -4552,6 +4581,9 @@ apiRouter.get('/player/active-call', (req, res) => {
     if (foundSession?.playerId) {
       resolvedPlayer = data.players.find((p) => p.id === foundSession.playerId);
       if (resolvedPlayer) target = resolvedPlayer.id;
+    } else if (foundSession?.userId) {
+      resolvedPlayer = data.players.find((p) => p.user_id === foundSession.userId);
+      if (resolvedPlayer) target = resolvedPlayer.id;
     }
     if (!resolvedPlayer) {
       resolvedPlayer = data.players.find(
@@ -4571,22 +4603,30 @@ apiRouter.get('/player/active-call', (req, res) => {
     if (resolvedPlayer) target = resolvedPlayer.id;
     else if (!target) target = playerCode;
   }
-  if (!resolvedPlayer && !target) {
+
+  const hasExplicitIdentifier = Boolean(playerId || playerCode || token);
+  if (!resolvedPlayer && !hasExplicitIdentifier) {
     resolvedPlayer = data.players.find((p) => p.status === 'active') || data.players[0];
     if (resolvedPlayer) target = resolvedPlayer.id;
   }
 
-  if (!target) {
+  const lookupTarget = resolvedPlayer?.id || target || playerCode;
+  if (!lookupTarget) {
     return res.json({ activeCall: null, pendingRestart: null, syncVersion: null });
   }
 
-  const activeCall = realtimeHub.getActiveCall(target);
+  const activeCall = realtimeHub.getActiveCall(lookupTarget);
+  if (!activeCall) {
+    // Trigger throttled background sync (non-blocking) in case another server instance saved a call
+    void db.syncFromFirestore().catch(() => {});
+  }
+
   const companyId = ((req.query.companyId as string)?.trim()) || resolvedPlayer?.company_id;
   const activePlaylist = resolvedPlayer?.playlist_id
     ? data.playlists.find((pl) => pl.id === resolvedPlayer!.playlist_id && pl.active !== false)
     : undefined;
   const pendingRestart = realtimeHub.checkAndClearPendingRestart(
-    resolvedPlayer?.id || target,
+    lookupTarget,
     companyId,
     activePlaylist?.id
   );
@@ -4605,13 +4645,44 @@ apiRouter.post('/player/restart', requireAuth, async (req: AuthenticatedRequest,
   try {
     await db.flushPendingFirestoreSync().catch(() => false);
     const { playerId, playlistId, companyId, fullReload, reason } = req.body;
+    const data = db.getData();
     const effectiveCompanyId =
       req.user?.role === 'admin'
         ? companyId || req.user.company_id
         : req.user?.company_id;
 
+    // Enforce store isolation when an operator triggers restart
+    let effectivePlayerId = playerId;
+    if (req.user?.role === 'operator') {
+      const operatorRecord = resolveOperatorRecord(data, req.user);
+      const operatorStoreId = operatorRecord?.store_id || null;
+      if (operatorStoreId) {
+        if (effectivePlayerId) {
+          const targetPlayer = data.players.find(
+            (p) =>
+              (p.id === effectivePlayerId || p.code.toLowerCase() === String(effectivePlayerId).toLowerCase()) &&
+              (!effectiveCompanyId || p.company_id === effectiveCompanyId)
+          );
+          if (!targetPlayer || targetPlayer.store_id !== operatorStoreId) {
+            return res.status(403).json({
+              status: 'error',
+              error: 'Permissão negada: este operador só pode reiniciar o player da sua unidade/loja.',
+            });
+          }
+          effectivePlayerId = targetPlayer.id;
+        } else {
+          const storePlayer = data.players.find(
+            (p) => p.company_id === effectiveCompanyId && p.store_id === operatorStoreId && p.status === 'active'
+          );
+          if (storePlayer) {
+            effectivePlayerId = storePlayer.id;
+          }
+        }
+      }
+    }
+
     const result = realtimeHub.sendRestartCommand({
-      playerId,
+      playerId: effectivePlayerId,
       playlistId,
       companyId: effectiveCompanyId,
       fullReload: !!fullReload,
@@ -4649,6 +4720,13 @@ apiRouter.get('/realtime/stream', (req, res) => {
     const foundSession = db.getSession(token);
     if (foundSession) {
       if (foundSession.playerId && !playerId) playerId = foundSession.playerId;
+      if (!playerId && foundSession.role === 'player' && foundSession.userId) {
+        const linked = data.players.find((pl) => pl.user_id === foundSession.userId);
+        if (linked) {
+          playerId = linked.id;
+          if (!playerCode) playerCode = linked.code;
+        }
+      }
       if (foundSession.companyId && !companyId) companyId = foundSession.companyId;
     } else {
       const p = data.players.find(
@@ -4673,20 +4751,22 @@ apiRouter.get('/realtime/stream', (req, res) => {
     );
     if (p) {
       playerId = p.id;
-      companyId = companyId || p.company_id;
-    }
-  }
-
-  if (playerId && !playerCode) {
-    const p = data.players.find((pl) => pl.id === playerId);
-    if (p) {
       playerCode = p.code;
       companyId = companyId || p.company_id;
     }
   }
 
-  // Fallback for standalone kiosk TV screens connecting without params
-  if (!playerId && !playerCode) {
+  if (playerId && !playerCode) {
+    const p = data.players.find((pl) => pl.id === playerId || pl.code.toLowerCase() === playerId!.toLowerCase());
+    if (p) {
+      playerId = p.id;
+      playerCode = p.code;
+      companyId = companyId || p.company_id;
+    }
+  }
+
+  // Fallback ONLY for truly anonymous standalone kiosk TV screens connecting with no identifiers at all
+  if (!playerId && !playerCode && !companyId && !token) {
     const p = data.players.find((pl) => pl.status === 'active') || data.players[0];
     if (p) {
       playerId = p.id;
