@@ -1,5 +1,6 @@
 import { Role, User, Company, CompanyStore, Plan, Player, Operator, Playlist, Media, RssFeed, RssPreset, RssArticle, CallPhrase, PlayerCall, AdminStats, CompanyStats, WeatherData, MediaIntegrityAuditReport, TransitionEffect, ProofOfPlaySummary, ProofOfPlayLog, R2Settings } from '../types';
 import { handleClientFallbackRequest } from './clientFirestoreFallback';
+import { getCachedToken as getInMemoryDriveToken, isRealOAuthToken } from './googleDrive';
 
 const TOKEN_KEY = 'indoor_media_token';
 
@@ -9,13 +10,14 @@ export const API_BASE_URL: string = (
   (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/+$/, '') || '/api'
 );
 
-// Detect purely static JAMstack deployments (e.g. Cloudflare Pages *.pages.dev without backend)
+// Detect purely static JAMstack deployments (e.g. Cloudflare Pages *.pages.dev, Firebase Hosting, Netlify without backend)
 const isExplicitStaticHost =
   typeof window !== 'undefined' &&
   !import.meta.env.VITE_API_BASE_URL &&
   (window.location.hostname.endsWith('.pages.dev') ||
    window.location.hostname.endsWith('.web.app') ||
-   window.location.hostname.endsWith('.firebaseapp.com'));
+   window.location.hostname.endsWith('.firebaseapp.com') ||
+   window.location.hostname.endsWith('.netlify.app'));
 
 let decoupledStaticUntil = 0;
 
@@ -90,6 +92,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (token) {
     headers['Authorization'] = `Bearer ${token}`;
+  }
+
+  if (endpoint.includes('/drive/') || endpoint.includes('/upload')) {
+    const driveToken = getInMemoryDriveToken();
+    if (driveToken && isRealOAuthToken(driveToken)) {
+      headers['X-Drive-Access-Token'] = driveToken;
+    }
   }
 
   if (!isLoginRequest) {
@@ -807,15 +816,10 @@ export const api = {
     clientDriveToken?: string;
     addToAllPlaylists?: boolean;
   }) => {
-    const rawToken =
-      data.clientDriveToken ||
-      localStorage.getItem('mindoors_gdrive_access_token') ||
-      localStorage.getItem('google_drive_access_token') ||
-      sessionStorage.getItem('mindoors_gdrive_access_token') ||
-      undefined;
+    const rawToken = data.clientDriveToken || getInMemoryDriveToken() || undefined;
 
     const storedDriveToken =
-      rawToken && rawToken !== 'cast-persistent-drive-session' && rawToken.length >= 20
+      rawToken && isRealOAuthToken(rawToken)
         ? rawToken
         : undefined;
 

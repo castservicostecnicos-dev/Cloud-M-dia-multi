@@ -2303,9 +2303,9 @@ export async function handleClientFallbackRequest(
       status: 'ok',
       structure: {
         rootFolder: {
-          id: dbData.drive_settings?.root_folder_id || '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
+          id: dbData.drive_settings?.root_folder_id || `root-${Date.now()}`,
           name: dbData.drive_settings?.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
-          webViewLink: dbData.drive_settings?.root_folder_url || 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
+          webViewLink: dbData.drive_settings?.root_folder_url || '',
         },
         clientFolder: { id: `folder-${Date.now()}`, name: clientName.trim() },
         categoryFolders: {
@@ -2326,12 +2326,15 @@ export async function handleClientFallbackRequest(
   }
 
   if (pathOnly === '/drive/test-connection' && method === 'POST') {
+    const isConnected = Boolean(dbData.drive_settings?.connected && dbData.drive_settings?.account_email);
     return {
       status: 'ok',
-      connected: true,
-      account_email: 'cast.servicostecnicos@gmail.com',
-      account_name: 'CAST Serviços Técnicos',
-      message: 'Conexão ativa para cast.servicostecnicos@gmail.com!',
+      connected: isConnected,
+      account_email: dbData.drive_settings?.account_email,
+      account_name: dbData.drive_settings?.account_name,
+      message: isConnected
+        ? `Conexão ativa para ${dbData.drive_settings.account_email}!`
+        : 'Google Drive não conectado. Clique em "Sign in with Google" para vincular sua conta.',
     };
   }
 
@@ -3374,20 +3377,25 @@ export async function handleClientFallbackRequest(
     return {
       status: 'ok',
       settings: dbData.drive_settings || {
-        connected: true,
-        account_email: 'cast.servicostecnicos@gmail.com',
-        account_name: 'CAST Serviços Técnicos',
+        connected: false,
         root_folder_name: 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
       },
     };
   }
 
   if (pathOnly === '/drive/settings' && method === 'POST') {
-    dbData.drive_settings = {
-      ...(dbData.drive_settings || {}),
-      ...(body || {}),
-      connected: true,
-    };
+    if (body?.connected === false) {
+      dbData.drive_settings = {
+        connected: false,
+        root_folder_name: body?.root_folder_name || dbData.drive_settings?.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
+      };
+    } else {
+      dbData.drive_settings = {
+        ...(dbData.drive_settings || {}),
+        ...(body || {}),
+        connected: body?.connected !== undefined ? Boolean(body.connected) : true,
+      };
+    }
     await saveCloudDb(dbData);
     return {
       status: 'ok',
@@ -3396,12 +3404,15 @@ export async function handleClientFallbackRequest(
   }
 
   if (pathOnly === '/drive/test-connection' && method === 'POST') {
+    const isConnected = Boolean(dbData.drive_settings?.connected && dbData.drive_settings?.account_email);
     return {
       status: 'ok',
-      connected: true,
-      account_email: dbData.drive_settings?.account_email || 'cast.servicostecnicos@gmail.com',
-      account_name: dbData.drive_settings?.account_name || 'Conta Conectada',
-      message: 'Conexão validada com sucesso.',
+      connected: isConnected,
+      account_email: dbData.drive_settings?.account_email,
+      account_name: dbData.drive_settings?.account_name,
+      message: isConnected
+        ? 'Conexão validada com sucesso.'
+        : 'Google Drive não conectado.',
     };
   }
 

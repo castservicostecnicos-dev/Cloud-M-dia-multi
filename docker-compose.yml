@@ -13,10 +13,13 @@ services:
     environment:
       - PORT=3000
       - NODE_ENV=production
-      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-gen-lang-client-0937994667}
-      - FIRESTORE_DATABASE_ID=${FIRESTORE_DATABASE_ID:-ai-studio-mdiaindoor-0ee6f26d-4225-42ad-910a-5d51615f2900}
+      - DATA_DIR=/app/data
+      - UPLOAD_DIR=/app/uploads
+      - FIREBASE_PROJECT_ID=${FIREBASE_PROJECT_ID:-deep-freedom-8szp9}
+      - FIRESTORE_DATABASE_ID=${FIRESTORE_DATABASE_ID:-ai-studio-remixmdiaindoor2-b21786e5-9cc2-4541-8854-9ca7fb6c84ba}
       - FIREBASE_API_KEY=${FIREBASE_API_KEY}
     volumes:
+      - midia_data:/app/data
       - midia_uploads:/app/uploads
 
   # 2. Inspect (App de Vistorias)
@@ -56,5 +59,7 @@ services:
   #     - "3004:3000"
 
 volumes:
+  midia_data:
+    driver: local
   midia_uploads:
     driver: local

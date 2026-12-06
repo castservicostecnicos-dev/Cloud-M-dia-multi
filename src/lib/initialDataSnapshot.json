@@ -1572,12 +1572,8 @@
   ],
   "drive_documents": [],
   "drive_settings": {
-    "connected": true,
-    "root_folder_name": "MÍDIA INDOOR - ARQUIVOS DO SISTEMA",
-    "account_email": "cast.servicostecnicos@gmail.com",
-    "account_name": "CAST Serviços Técnicos",
-    "root_folder_id": "19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1",
-    "root_folder_url": "https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1"
+    "connected": false,
+    "root_folder_name": "MÍDIA INDOOR - ARQUIVOS DO SISTEMA"
   },
   "r2_settings": {
     "enabled": false,

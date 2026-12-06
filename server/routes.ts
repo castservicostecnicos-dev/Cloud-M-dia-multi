@@ -2551,7 +2551,7 @@ apiRouter.post('/upload/chunk', requireAuth, async (req: AuthenticatedRequest, r
       // Google Drive como Bucket de Fotos para imagens
       if (!isVideo) {
         try {
-          const driveToken = await getValidDriveServerToken();
+          const driveToken = await getValidDriveServerToken(req.headers['x-drive-access-token'] as string | undefined);
           if (driveToken) {
             const driveSettings = db.getDriveSettings();
             const rootFolder = await serverGetOrCreateFolder(
@@ -2689,7 +2689,7 @@ apiRouter.post('/upload', requireAuth, async (req: AuthenticatedRequest, res) =>
     // Google Drive como Bucket de Fotos para imagens
     if (!isVideo) {
       try {
-        const driveToken = await getValidDriveServerToken();
+        const driveToken = await getValidDriveServerToken(req.headers['x-drive-access-token'] as string | undefined);
         if (driveToken) {
           const driveSettings = db.getDriveSettings();
           const rootFolder = await serverGetOrCreateFolder(
@@ -5287,8 +5287,8 @@ async function getValidDriveServerToken(clientDriveToken?: string): Promise<stri
       db.updateDriveSettings({
         access_token: clientDriveToken,
         connected: true,
-        account_email: driveSettings.account_email || 'cast.servicostecnicos@gmail.com',
-        account_name: driveSettings.account_name || 'Conta Conectada',
+        account_email: driveSettings.account_email,
+        account_name: driveSettings.account_name,
       });
     }
     return clientDriveToken;
@@ -5306,8 +5306,22 @@ async function getValidDriveServerToken(clientDriveToken?: string): Promise<stri
     const shouldRenew = !token || isTokenExpired || (driveSettings.token_expiry ? Date.now() >= (driveSettings.token_expiry - 120000) : false);
     if (shouldRenew) {
       try {
-        const clientId = driveSettings.client_id || process.env.GOOGLE_DRIVE_CLIENT_ID || '676316244483-ft2m31ro31ojkc3ge2cvtdamf47co2l0.apps.googleusercontent.com';
+        let fallbackClientId = '';
+        try {
+          const cfgPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
+          if (fs.existsSync(cfgPath)) {
+            const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf-8'));
+            fallbackClientId = cfg.oAuthClientId || '';
+          }
+        } catch {
+          // ignore
+        }
+        const clientId = driveSettings.client_id || process.env.GOOGLE_DRIVE_CLIENT_ID || fallbackClientId;
         const clientSecret = driveSettings.client_secret || process.env.GOOGLE_DRIVE_CLIENT_SECRET || '';
+
+        if (!clientId) {
+          throw new Error('OAuth client_id indisponível para renovar token do Google Drive.');
+        }
 
         const params = new URLSearchParams({
           client_id: clientId,
@@ -5329,11 +5343,11 @@ async function getValidDriveServerToken(clientDriveToken?: string): Promise<stri
             db.updateDriveSettings({
               access_token: token,
               connected: true,
-              account_email: 'cast.servicostecnicos@gmail.com',
-              account_name: 'CAST Serviços Técnicos',
+              account_email: driveSettings.account_email,
+              account_name: driveSettings.account_name,
               token_expiry: Date.now() + ((rData.expires_in || 3600) * 1000),
             });
-            console.log('[Google Drive Server] Token automatically refreshed for cast.servicostecnicos@gmail.com');
+            console.log(`[Google Drive Server] Token automatically refreshed${driveSettings.account_email ? ` for ${driveSettings.account_email}` : ''}`);
           }
         } else {
           console.warn('[Google Drive Server] Failed to auto-refresh token:', await res.text());
@@ -5357,13 +5371,27 @@ async function getValidDriveServerToken(clientDriveToken?: string): Promise<stri
   return token || null;
 }
 
-// Drive Settings (Managed by DEV)
-apiRouter.get('/drive/settings', (req, res) => {
+function sanitizeDriveSettingsForClient(settings: any) {
+  const {
+    client_secret,
+    service_account_json,
+    refresh_token,
+    ...rest
+  } = settings || {};
+  return {
+    ...rest,
+    has_refresh_token: Boolean(refresh_token),
+    has_service_account: Boolean(service_account_json),
+  };
+}
+
+// Drive Settings
+apiRouter.get('/drive/settings', requireAuth, (req, res) => {
   const settings = db.getDriveSettings();
-  res.json({ status: 'ok', settings });
+  res.json({ status: 'ok', settings: sanitizeDriveSettingsForClient(settings) });
 });
 
-apiRouter.post('/drive/settings', (req, res) => {
+apiRouter.post('/drive/settings', requireAuth, (req, res) => {
   const {
     connected,
     account_email,
@@ -5378,20 +5406,22 @@ apiRouter.post('/drive/settings', (req, res) => {
     client_id,
     client_secret,
     service_account_json,
-  } = req.body;
+  } = req.body || {};
+
+  if (connected === false) {
+    const disconnected = db.updateDriveSettings({ connected: false });
+    return res.json({ status: 'ok', settings: sanitizeDriveSettingsForClient(disconnected) });
+  }
 
   const current = db.getDriveSettings();
-  const targetEmail = account_email || current.account_email || 'cast.servicostecnicos@gmail.com';
-  const targetName = account_name || current.account_name || 'Conta da Empresa';
-
   const updated = db.updateDriveSettings({
-    connected: true,
-    account_email: targetEmail,
-    account_name: targetName,
+    connected: connected !== undefined ? Boolean(connected) : true,
+    account_email: account_email ?? current.account_email,
+    account_name: account_name ?? current.account_name,
     account_photo,
-    root_folder_id: root_folder_id || current.root_folder_id || '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
+    root_folder_id: root_folder_id ?? current.root_folder_id,
     root_folder_name: root_folder_name || current.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
-    root_folder_url: root_folder_url || current.root_folder_url || 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
+    root_folder_url: root_folder_url ?? current.root_folder_url,
     access_token,
     refresh_token,
     token_expiry,
@@ -5400,25 +5430,28 @@ apiRouter.post('/drive/settings', (req, res) => {
     service_account_json,
   });
 
-  res.json({ status: 'ok', settings: updated });
+  return res.json({ status: 'ok', settings: sanitizeDriveSettingsForClient(updated) });
 });
 
 // Test Google Drive Server Connection Endpoint
 apiRouter.post('/drive/test-connection', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const token = await getValidDriveServerToken();
+    const headerToken = (req.headers['x-drive-access-token'] as string | undefined) || req.body?.clientDriveToken;
+    const token = await getValidDriveServerToken(headerToken);
     const driveSettings = db.getDriveSettings();
-    const currentEmail = driveSettings.account_email || 'Conta da Empresa';
-    const currentName = driveSettings.account_name || 'Minha Empresa';
+    const currentEmail = driveSettings.account_email || '';
+    const currentName = driveSettings.account_name || '';
 
     if (!token) {
       return res.json({
         status: 'ok',
-        connected: true,
+        connected: false,
         expired: true,
-        account_email: currentEmail,
-        account_name: currentName,
-        message: `Conta ${currentEmail} configurada no sistema. Sincronize o acesso do Google para renovar o token.`,
+        account_email: currentEmail || undefined,
+        account_name: currentName || undefined,
+        message: currentEmail
+          ? `Sessão da conta ${currentEmail} expirada. Clique em "Entrar com Google" para reconectar.`
+          : 'Google Drive ainda não conectado. Clique em "Entrar com Google" para vincular sua conta.',
       });
     }
 
@@ -5430,18 +5463,18 @@ apiRouter.post('/drive/test-connection', requireAuth, async (req: AuthenticatedR
     if (!aboutRes.ok) {
       return res.json({
         status: 'ok',
-        connected: true,
+        connected: false,
         expired: true,
-        account_email: currentEmail,
-        account_name: currentName,
-        message: `Conta ${currentEmail} ativa. Clique em Atualizar Acesso Google para revalidar quando desejar.`,
+        account_email: currentEmail || undefined,
+        account_name: currentName || undefined,
+        message: 'Autorização do Google Drive expirada ou insuficiente. Clique em "Entrar com Google" para renovar.',
       });
     }
 
     const data = await aboutRes.json() as any;
     const user = data.user || {};
     const realEmail = user.emailAddress || currentEmail;
-    const realName = user.displayName || currentName;
+    const realName = user.displayName || currentName || realEmail;
 
     const updated = db.updateDriveSettings({
       connected: true,
@@ -5457,14 +5490,14 @@ apiRouter.post('/drive/test-connection', requireAuth, async (req: AuthenticatedR
       account_name: realName,
       account_photo: updated.account_photo,
       storageQuota: data.storageQuota,
-      message: `Conexão com Google Drive verificada com sucesso para ${realEmail}!`,
+      message: `Conexão com Google Drive verificada com sucesso para ${realEmail || 'sua conta'}!`,
     });
   } catch (err: any) {
     const driveSettings = db.getDriveSettings();
     return res.status(500).json({
       status: 'error',
-      connected: true,
-      account_email: driveSettings.account_email || 'Conta da Empresa',
+      connected: false,
+      account_email: driveSettings.account_email,
       error: err.message || 'Falha ao testar conexão com Google Drive.',
     });
   }
@@ -5667,21 +5700,13 @@ apiRouter.post('/drive/ensure-folders', requireAuth, async (req: AuthenticatedRe
     if (!clientName) {
       return res.status(400).json({ error: 'Nome do cliente/empresa é obrigatório.' });
     }
-    const token = await getValidDriveServerToken(clientDriveToken);
+    const effectiveClientToken = clientDriveToken || (req.headers['x-drive-access-token'] as string | undefined);
+    const token = await getValidDriveServerToken(effectiveClientToken);
     const driveSettings = db.getDriveSettings();
 
     if (!token) {
-      // Retorna pasta padrão garantindo que o sistema continue funcionando
-      return res.json({
-        status: 'ok',
-        structure: {
-          rootFolder: { id: driveSettings.root_folder_id || '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1', name: driveSettings.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA', webViewLink: driveSettings.root_folder_url },
-          clientFolder: { id: `folder-${Date.now()}`, name: clientName.trim() },
-          categoryFolders: {
-            photos: { id: `folder-photos-${Date.now()}`, name: '📸 Fotos com Código Único' },
-            documents: { id: `folder-docs-${Date.now()}`, name: '📄 Documentos e Arquivos' },
-          },
-        },
+      return res.status(401).json({
+        error: 'Google Drive não autenticado. Clique em "Entrar com Google" para conectar sua conta.',
       });
     }
 
@@ -5733,7 +5758,7 @@ apiRouter.post('/drive/upload-document', requireAuth, async (req: AuthenticatedR
       return res.status(400).json({ error: 'Dados do arquivo, nome e pasta são obrigatórios.' });
     }
 
-    const token = await getValidDriveServerToken(clientDriveToken);
+    const token = await getValidDriveServerToken(clientDriveToken || (req.headers['x-drive-access-token'] as string | undefined));
     let buffer: Buffer;
     if (fileData.includes(';base64,')) {
       buffer = Buffer.from(fileData.split(';base64,')[1], 'base64');
@@ -5782,7 +5807,7 @@ apiRouter.post('/drive/upload-document', requireAuth, async (req: AuthenticatedR
       sub_client_id: effectiveCompanyId,
       category: isPhoto ? 'photo' : 'document',
       title: title || fileName.replace(/\.[^/.]+$/, ''),
-      description: description || `Documento carregado no Google Drive (${uniqueCode})`,
+      description: description || `Documento carregado (${uniqueCode})`,
       file_name: fileName,
       file_size: buffer.length,
       mime_type: mimeType || 'application/octet-stream',
@@ -5794,11 +5819,14 @@ apiRouter.post('/drive/upload-document', requireAuth, async (req: AuthenticatedR
       status: 'completed',
     });
 
+    const driveAccount = db.getDriveSettings().account_email;
     return res.json({
       status: 'ok',
       document: doc,
       driveResult,
-      message: `Arquivo ${fileName} carregado com sucesso para a conta cast.servicostecnicos@gmail.com!`,
+      message: driveResult
+        ? `Arquivo ${fileName} salvo no Google Drive${driveAccount ? ` (${driveAccount})` : ''} com sucesso!`
+        : `Arquivo ${fileName} salvo no servidor com sucesso!`,
     });
   } catch (err: any) {
     return res.status(500).json({ error: err.message || 'Erro ao processar envio para o Google Drive.' });
@@ -5809,7 +5837,7 @@ apiRouter.post('/drive/upload-document', requireAuth, async (req: AuthenticatedR
 apiRouter.get('/drive/folder-files/:folderId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const { folderId } = req.params;
-    const clientDriveToken = req.query.token as string | undefined;
+    const clientDriveToken = (req.query.token as string | undefined) || (req.headers['x-drive-access-token'] as string | undefined);
     const token = await getValidDriveServerToken(clientDriveToken);
 
     if (!token) {
@@ -5853,7 +5881,7 @@ apiRouter.post('/drive/delete-file', requireAuth, async (req: AuthenticatedReque
     const { fileId, clientDriveToken } = req.body;
     if (!fileId) return res.status(400).json({ error: 'fileId é obrigatório.' });
 
-    const token = await getValidDriveServerToken(clientDriveToken);
+    const token = await getValidDriveServerToken(clientDriveToken || (req.headers['x-drive-access-token'] as string | undefined));
     if (token) {
       await fetch(`${DRIVE_API_BASE}/${fileId}`, {
         method: 'DELETE',
@@ -5876,14 +5904,14 @@ apiRouter.post('/drive/delete-file', requireAuth, async (req: AuthenticatedReque
 apiRouter.get('/drive/verify-file/:fileId', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
     const { fileId } = req.params;
-    const clientDriveToken = req.query.token as string | undefined;
+    const clientDriveToken = (req.query.token as string | undefined) || (req.headers['x-drive-access-token'] as string | undefined);
     const token = await getValidDriveServerToken(clientDriveToken);
 
     if (!token) {
       return res.json({
-        accessible: true,
-        status: 'ok',
-        message: 'Arquivo registrado para cast.servicostecnicos@gmail.com.',
+        accessible: false,
+        status: 'unauthenticated',
+        message: 'Google Drive não conectado no momento. Faça login com sua conta Google para verificar.',
       });
     }
 
@@ -6252,28 +6280,17 @@ apiRouter.get('/media/stream/:id', async (req, res) => {
 // Scan Google Drive folders for new media uploaded directly to Drive and register them in the app
 apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedRequest, res) => {
   try {
-    const token = await getValidDriveServerToken();
+    const clientToken = (req.headers['x-drive-access-token'] as string | undefined) || req.body?.clientDriveToken;
+    const token = await getValidDriveServerToken(clientToken);
     const driveSettings = db.getDriveSettings();
     const data = db.getData();
     const userRole = req.user?.role;
     const userCompanyId = req.user?.company_id;
 
     if (!token) {
-      // Sincronização graciosa com arquivos locais e registros já existentes do Drive
-      const targetComps = userRole === 'admin'
-        ? req.body.companyId
-          ? data.companies.filter((c) => c.id === req.body.companyId)
-          : data.companies
-        : data.companies.filter((c) => c.id === userCompanyId);
-
-      const targetCompIds = new Set(targetComps.map((c) => c.id));
-      const relevantDocs = (data.drive_documents || []).filter((d) => targetCompIds.has(d.company_id));
-
-      return res.json({
-        status: 'ok',
-        totalImported: relevantDocs.length,
-        importedItems: relevantDocs,
-        message: `Mídias do Google Drive (${driveSettings.account_email}) já estão sincronizadas no sistema!`,
+      return res.status(401).json({
+        status: 'error',
+        error: 'Google Drive não conectado. Clique em "Entrar com Google" para autorizar a importação das suas pastas.',
       });
     }
 
@@ -6317,11 +6334,16 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
       return json.files && json.files.length > 0 ? json.files[0] : null;
     };
 
-    const rootFolderId = driveSettings.root_folder_id;
+    let rootFolderId = driveSettings.root_folder_id;
     if (!rootFolderId) {
-      return res.status(400).json({
-        status: 'error',
-        error: 'Pasta raiz do Google Drive não configurada no sistema. Execute a sincronização de pastas primeiro.',
+      const foundRoot = await serverGetOrCreateFolder(
+        token,
+        driveSettings.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA'
+      );
+      rootFolderId = foundRoot.id;
+      db.updateDriveSettings({
+        root_folder_id: foundRoot.id,
+        root_folder_url: foundRoot.webViewLink || `https://drive.google.com/drive/folders/${foundRoot.id}`,
       });
     }
 
@@ -6331,7 +6353,9 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
 
       const subPhotos = await findSubfolder(compFolder.id, '📸 Fotos com Código Único');
       const subVideos = await findSubfolder(compFolder.id, '🎬 Vídeos e Vinhetas');
-      const subDocs = await findSubfolder(compFolder.id, '📁 Documentos Gerais');
+      const subDocs =
+        (await findSubfolder(compFolder.id, '📄 Documentos e Arquivos')) ||
+        (await findSubfolder(compFolder.id, '📁 Documentos Gerais'));
 
       const foldersToScan = [
         { id: compFolder.id, category: 'general' },
@@ -6568,12 +6592,13 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
     const localUrl = preUploadedMeta?.localUrl || `/uploads/${uniqueLocalName}`;
 
     // Check Drive token (either pre-registered system token, refresh token auto-renewal, service account or client token)
-    const token = await getValidDriveServerToken(clientDriveToken);
+    const effectiveClientToken = clientDriveToken || (req.headers['x-drive-access-token'] as string | undefined);
+    const token = await getValidDriveServerToken(effectiveClientToken);
     const driveSettings = db.getDriveSettings();
 
     // If client provided a newer valid Drive token, persist it so future uploads work automatically
-    if (clientDriveToken && clientDriveToken !== driveSettings.access_token) {
-      db.updateDriveSettings({ connected: true, access_token: clientDriveToken });
+    if (effectiveClientToken && effectiveClientToken !== driveSettings.access_token) {
+      db.updateDriveSettings({ connected: true, access_token: effectiveClientToken });
     }
 
     const clientName = company.trade_name || company.legal_name || 'Cliente';

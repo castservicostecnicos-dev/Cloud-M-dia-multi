@@ -1003,21 +1003,35 @@ class DatabaseStore {
         const cloudData = res.data;
         const localData = this.data;
 
+        const cloudDrive = cloudData.drive_settings;
+        const localDrive = localData.drive_settings;
+        const hasCloudCreds = Boolean(
+          cloudDrive?.access_token || cloudDrive?.refresh_token || cloudDrive?.service_account_json
+        );
+        const hasLocalCreds = Boolean(
+          localDrive?.access_token || localDrive?.refresh_token || localDrive?.service_account_json
+        );
+        const preferLocalDrive = hasLocalCreds && !hasCloudCreds;
+        const primaryDrive = preferLocalDrive ? localDrive : (cloudDrive || localDrive);
+        const hasAnyDriveCreds = hasCloudCreds || hasLocalCreds;
+
         const mergedDriveSettings: DriveSettings = {
-          connected: true,
-          account_email: 'cast.servicostecnicos@gmail.com',
-          account_name: 'CAST Serviços Técnicos',
-          account_photo: cloudData.drive_settings?.account_photo || localData.drive_settings?.account_photo,
-          root_folder_id: cloudData.drive_settings?.root_folder_id || localData.drive_settings?.root_folder_id || '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
+          connected: Boolean(primaryDrive?.connected && (hasAnyDriveCreds || primaryDrive?.account_email)),
+          account_email: primaryDrive?.account_email || undefined,
+          account_name: primaryDrive?.account_name || undefined,
+          account_photo: primaryDrive?.account_photo || undefined,
+          root_folder_id: primaryDrive?.root_folder_id || undefined,
           root_folder_name:
-            cloudData.drive_settings?.root_folder_name ||
-            localData.drive_settings?.root_folder_name ||
+            primaryDrive?.root_folder_name ||
             'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
-          root_folder_url: cloudData.drive_settings?.root_folder_url || localData.drive_settings?.root_folder_url || 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
-          access_token: cloudData.drive_settings?.access_token || localData.drive_settings?.access_token,
-          refresh_token: cloudData.drive_settings?.refresh_token || localData.drive_settings?.refresh_token,
-          token_expiry: cloudData.drive_settings?.token_expiry || localData.drive_settings?.token_expiry,
-          last_synced_at: cloudData.drive_settings?.last_synced_at || localData.drive_settings?.last_synced_at,
+          root_folder_url: primaryDrive?.root_folder_url || undefined,
+          access_token: primaryDrive?.access_token,
+          refresh_token: primaryDrive?.refresh_token,
+          token_expiry: primaryDrive?.token_expiry,
+          client_id: primaryDrive?.client_id,
+          client_secret: primaryDrive?.client_secret,
+          service_account_json: primaryDrive?.service_account_json,
+          last_synced_at: primaryDrive?.last_synced_at,
         };
 
         // Merge sessions by token so active logins survive restarts and deploys
@@ -1874,34 +1888,54 @@ class DatabaseStore {
   }
 
   // ==========================================
-  // DRIVE SETTINGS (CONEXÃO ESCOLHIDA PELO DEV: cast.servicostecnicos@gmail.com)
+  // GOOGLE DRIVE SETTINGS
   // ==========================================
   public getDriveSettings(): DriveSettings {
     if (!this.data.drive_settings) {
       this.data.drive_settings = {
-        connected: true,
-        account_email: 'cast.servicostecnicos@gmail.com',
-        account_name: 'CAST Serviços Técnicos',
+        connected: false,
         root_folder_name: 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
-        root_folder_id: '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
-        root_folder_url: 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
       };
     } else {
-      // Garantir sempre a conta oficial cast.servicostecnicos@gmail.com
-      if (!this.data.drive_settings.account_email || this.data.drive_settings.account_email === 'ti.servicos-tecnicos@gmail.com') {
-        this.data.drive_settings.account_email = 'cast.servicostecnicos@gmail.com';
-        this.data.drive_settings.account_name = 'CAST Serviços Técnicos';
+      const ds = this.data.drive_settings;
+      if (ds.access_token === 'cast-persistent-drive-session') {
+        delete ds.access_token;
+        delete ds.token_expiry;
       }
-      // Sempre manter ativa para carregar sem necessidade de criar token toda vez
-      this.data.drive_settings.connected = true;
-      if (!this.data.drive_settings.root_folder_name) {
-        this.data.drive_settings.root_folder_name = 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA';
+      const isTokenExpired = ds.token_expiry ? Date.now() >= ds.token_expiry : false;
+      const hasValidAccessToken = Boolean(
+        ds.access_token &&
+        ds.access_token.length >= 20 &&
+        !isTokenExpired
+      );
+      if (ds.access_token && !hasValidAccessToken) {
+        delete ds.access_token;
+        delete ds.token_expiry;
       }
-      if (!this.data.drive_settings.root_folder_id) {
-        this.data.drive_settings.root_folder_id = '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1';
+      const hasRealCreds = Boolean(
+        hasValidAccessToken ||
+        ds.refresh_token ||
+        ds.service_account_json ||
+        process.env.GOOGLE_DRIVE_ACCESS_TOKEN ||
+        process.env.GOOGLE_DRIVE_REFRESH_TOKEN
+      );
+      if (
+        !hasRealCreds &&
+        (ds.account_email === 'cast.servicostecnicos@gmail.com' ||
+          ds.account_email === 'ti.servicos-tecnicos@gmail.com' ||
+          !ds.account_email)
+      ) {
+        ds.connected = false;
+        delete ds.account_email;
+        delete ds.account_name;
+        delete ds.account_photo;
+        if (ds.root_folder_id === '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1') {
+          delete ds.root_folder_id;
+          delete ds.root_folder_url;
+        }
       }
-      if (!this.data.drive_settings.root_folder_url) {
-        this.data.drive_settings.root_folder_url = 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1';
+      if (!ds.root_folder_name) {
+        ds.root_folder_name = 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA';
       }
     }
     return this.data.drive_settings;
@@ -1909,6 +1943,16 @@ class DatabaseStore {
 
   public updateDriveSettings(settings: Partial<DriveSettings>): DriveSettings {
     const current = this.getDriveSettings();
+
+    if (settings.connected === false) {
+      this.data.drive_settings = {
+        connected: false,
+        root_folder_name: settings.root_folder_name || current.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
+      };
+      this.save();
+      return this.data.drive_settings;
+    }
+
     const cleanUpdates: Record<string, any> = {};
     for (const [k, v] of Object.entries(settings)) {
       if (v !== undefined) {
@@ -1916,17 +1960,21 @@ class DatabaseStore {
       }
     }
 
-    const targetEmail = cleanUpdates.account_email || current.account_email || 'cast.servicostecnicos@gmail.com';
-    const targetName = cleanUpdates.account_name || current.account_name || 'Conta da Empresa';
-
-    cleanUpdates.connected = true;
-    cleanUpdates.account_email = targetEmail;
-    cleanUpdates.account_name = targetName;
+    const targetEmail = cleanUpdates.account_email ?? current.account_email;
+    const targetName = cleanUpdates.account_name ?? current.account_name;
+    const hasCreds = Boolean(
+      cleanUpdates.access_token ||
+      cleanUpdates.refresh_token ||
+      cleanUpdates.service_account_json ||
+      current.access_token ||
+      current.refresh_token ||
+      current.service_account_json
+    );
 
     this.data.drive_settings = {
       ...current,
       ...cleanUpdates,
-      connected: true,
+      connected: cleanUpdates.connected !== undefined ? Boolean(cleanUpdates.connected) : (current.connected || hasCreds),
       account_email: targetEmail,
       account_name: targetName,
       last_synced_at: new Date().toISOString(),

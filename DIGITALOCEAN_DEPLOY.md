@@ -46,13 +46,15 @@ git clone https://github.com/SEU-USUARIO/SEU-REPOSITORIO-MIDIA.git /var/www/midi
 cd /var/www/midia-indoor
 ```
 
-2. Crie o arquivo `.env` com as configurações do banco Firebase:
+2. Crie o arquivo `.env` com as configurações do banco Firebase e armazenamento:
 ```bash
 cat << 'EOF' > .env
 PORT=3000
 NODE_ENV=production
-FIREBASE_PROJECT_ID=gen-lang-client-0937994667
-FIRESTORE_DATABASE_ID=ai-studio-mdiaindoor-0ee6f26d-4225-42ad-910a-5d51615f2900
+DATA_DIR=/app/data
+UPLOAD_DIR=/app/uploads
+FIREBASE_PROJECT_ID=deep-freedom-8szp9
+FIRESTORE_DATABASE_ID=ai-studio-remixmdiaindoor2-b21786e5-9cc2-4541-8854-9ca7fb6c84ba
 EOF
 ```
 

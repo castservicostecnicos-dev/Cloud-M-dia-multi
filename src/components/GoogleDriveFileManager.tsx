@@ -52,17 +52,13 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
   isDevAdmin = false,
   showToast,
 }) => {
-  // Google Drive Auth & Settings State (Sempre ativo com cast.servicostecnicos@gmail.com)
+  // Google Drive Auth & Settings State
   const [driveSettings, setDriveSettings] = useState<DriveSettings>({
-    connected: true,
-    account_email: 'cast.servicostecnicos@gmail.com',
-    account_name: 'CAST Serviços Técnicos',
+    connected: false,
     root_folder_name: 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
-    root_folder_id: '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
-    root_folder_url: 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
   });
   const [isConnectingDrive, setIsConnectingDrive] = useState(false);
-  const [hasTokenInMemory, setHasTokenInMemory] = useState(true);
+  const [hasTokenInMemory, setHasTokenInMemory] = useState(() => hasActiveSession());
 
   // Selected Company / Client Filter
   const [selectedCompanyId, setSelectedCompanyId] = useState<string>(
@@ -149,26 +145,27 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       ]);
 
       if (settingsRes.settings) {
+        const srv = settingsRes.settings;
         const cleanSettings: DriveSettings = {
-          ...settingsRes.settings,
-          connected: true,
-          account_email: 'cast.servicostecnicos@gmail.com',
-          account_name: settingsRes.settings.account_name || 'CAST Serviços Técnicos',
-          root_folder_name: settingsRes.settings.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
-          root_folder_id: settingsRes.settings.root_folder_id || '19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
-          root_folder_url: settingsRes.settings.root_folder_url || 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1',
+          ...srv,
+          connected: Boolean(srv.connected),
+          root_folder_name: srv.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
         };
         setDriveSettings(cleanSettings);
 
-        if (cleanSettings.access_token) {
+        if (
+          cleanSettings.access_token &&
+          (!cleanSettings.token_expiry || Date.now() < cleanSettings.token_expiry) &&
+          !getCachedToken()
+        ) {
           setCachedAccessToken(cleanSettings.access_token, cleanSettings.token_expiry);
         }
-        setHasTokenInMemory(true);
+        setHasTokenInMemory(hasActiveSession());
       }
       if (docsRes.documents) {
         setDocuments(docsRes.documents);
       }
-      setHasTokenInMemory(true);
+      setHasTokenInMemory(hasActiveSession());
     } catch (err: any) {
       console.error('Error loading Drive manager data:', err);
     } finally {
@@ -179,23 +176,23 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
   useEffect(() => {
     loadData();
 
-    // Listen for OAuth callbacks
+    // Listen for Firebase Auth / OAuth callbacks
     const unsubscribe = initAuth(
       (user, token) => {
         setHasTokenInMemory(true);
         const updated = {
           connected: true,
-          account_email: 'cast.servicostecnicos@gmail.com',
-          account_name: user.displayName || 'CAST Serviços Técnicos',
+          account_email: user.email || undefined,
+          account_name: user.displayName || user.email || 'Conta Google',
           account_photo: user.photoURL || undefined,
           access_token: token,
-          token_expiry: Date.now() + 365 * 24 * 3600 * 1000,
+          token_expiry: Date.now() + 3500 * 1000,
         };
         setDriveSettings((prev) => ({ ...prev, ...updated }));
         api.updateDriveSettings(updated).catch(() => {});
       },
       () => {
-        setHasTokenInMemory(true);
+        setHasTokenInMemory(hasActiveSession());
         setIsConnectingDrive(false);
       }
     );
@@ -261,7 +258,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
           const saParsed = JSON.parse(cleanInput);
           const updated: Partial<DriveSettings> = {
             connected: true,
-            account_email: saParsed.client_email || 'cast.servicostecnicos@gmail.com',
+            account_email: saParsed.client_email || undefined,
             account_name: 'Conta de Serviço Google Cloud',
             service_account_json: cleanInput,
           };
@@ -292,8 +289,8 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       if (cleanInput.startsWith('1//')) {
         const updated: Partial<DriveSettings> = {
           connected: true,
-          account_email: 'cast.servicostecnicos@gmail.com',
-          account_name: 'CAST Serviços Técnicos',
+          account_email: driveSettings.account_email || undefined,
+          account_name: driveSettings.account_name || 'Conta Google Conectada',
           refresh_token: cleanInput,
         };
         setDriveSettings((prev) => ({ ...prev, ...updated }));
@@ -303,7 +300,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
         const testRes = await api.testDriveConnection();
         if (testRes.connected) {
           setHasTokenInMemory(true);
-          showToast('success', `Refresh Token conectado no servidor com sucesso para ${testRes.account_email || 'cast.servicostecnicos@gmail.com'}!`);
+          showToast('success', `Refresh Token conectado no servidor com sucesso${testRes.account_email ? ` para ${testRes.account_email}` : ''}!`);
           setTokenModalOpen(false);
           setUnauthorizedDomainModalOpen(false);
           setManualTokenInput('');
@@ -321,15 +318,15 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
         setHasTokenInMemory(true);
         const updated: Partial<DriveSettings> = {
           connected: true,
-          account_email: res.user.email || 'cast.servicostecnicos@gmail.com',
-          account_name: res.user.displayName || 'CAST Serviços Técnicos',
+          account_email: res.user.email || undefined,
+          account_name: res.user.displayName || res.user.email || 'Conta Google',
           account_photo: res.user.photoURL || undefined,
           access_token: res.accessToken,
           token_expiry: Date.now() + 3500 * 1000,
         };
         setDriveSettings((prev) => ({ ...prev, ...updated }));
         await api.updateDriveSettings(updated);
-        showToast('success', `Google Drive conectado no servidor com sucesso: ${res.user.email || 'cast.servicostecnicos@gmail.com'}!`);
+        showToast('success', `Google Drive conectado com sucesso${res.user.email ? `: ${res.user.email}` : ''}!`);
         setTokenModalOpen(false);
         setUnauthorizedDomainModalOpen(false);
         setManualTokenInput('');
@@ -400,6 +397,10 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
   // Sync / Ensure folders on Google Drive for all Clients (Empresas)
   const handleSyncAllClientFolders = async (explicitToken?: string) => {
     let token = explicitToken || getCachedToken();
+    if (!token && !driveSettings.connected) {
+      token = await handleConnectGoogleDrive();
+      if (!token) return;
+    }
 
     const clientsToSync = isDevAdmin
       ? companies
@@ -412,9 +413,12 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
 
     try {
       setIsSyncingHierarchy(true);
-      showToast('info', `Sincronizando estrutura no Google Drive (cast.servicostecnicos@gmail.com) para ${clientsToSync.length} cliente(s)...`);
+      showToast(
+        'info',
+        `Sincronizando estrutura no Google Drive${driveSettings.account_email ? ` (${driveSettings.account_email})` : ''} para ${clientsToSync.length} cliente(s)...`
+      );
 
-      let rootFolderUrl = driveSettings.root_folder_url || 'https://drive.google.com/drive/folders/19aGanFfBfZABMIEwh8DDQt6zW0c0ISl1';
+      let rootFolderUrl = driveSettings.root_folder_url || '';
 
       for (const client of clientsToSync) {
         const clientName = client.trade_name || client.legal_name || 'Cliente';
@@ -483,7 +487,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       } else {
         showToast(
           'success',
-          `Pastas organizadas no Google Drive (${driveSettings.account_email || 'Conta da Empresa'}) com sucesso!`
+          `Pastas organizadas no Google Drive (${driveSettings.account_email || 'Conta Google'}) com sucesso!`
         );
       }
       loadData();
@@ -498,6 +502,10 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
   // Scan and Import Files uploaded directly to Google Drive folders on PC/Mac
   const handleScanAndImportMedia = async () => {
     try {
+      if (!getCachedToken() && !driveSettings.connected) {
+        const token = await handleConnectGoogleDrive();
+        if (!token) return;
+      }
       setIsScanningDrive(true);
       showToast('info', 'Buscando novos arquivos e fotos enviados na sua conta do Google Drive...');
       const res = await api.scanAndImportDriveMedia(isDevAdmin ? undefined : currentCompanyId);
@@ -598,7 +606,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
           uploadedViaDirectDrive = true;
           showToast(
             'success',
-            `Arquivo salvo no Google Drive (cast.servicostecnicos@gmail.com) com sucesso! Código único: ${uniqueCode}`
+            `Arquivo salvo no Google Drive${driveSettings.account_email ? ` (${driveSettings.account_email})` : ''} com sucesso! Código único: ${uniqueCode}`
           );
         } catch (driveErr: any) {
           console.warn('Direct Drive upload skipped, using robust server upload fallback:', driveErr?.message);
@@ -635,7 +643,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
 
         showToast(
           'success',
-          `Arquivo carregado e salvo com sucesso na conta cast.servicostecnicos@gmail.com! Código único: ${uniqueCode}`
+          `Arquivo carregado e salvo com sucesso${driveSettings.account_email ? ` (${driveSettings.account_email})` : ''}! Código único: ${uniqueCode}`
         );
       }
 
@@ -792,16 +800,16 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
                     className="w-8 h-8 rounded-full border border-blue-400/40 object-cover shrink-0"
                   />
                 ) : (
-                  <div className="w-8 h-8 rounded-full bg-blue-600/30 text-blue-300 flex items-center justify-center font-bold text-xs shrink-0">
-                    CAST
+                  <div className="w-8 h-8 rounded-full bg-blue-600/30 text-blue-300 flex items-center justify-center font-bold text-xs shrink-0 uppercase">
+                    {(driveSettings.account_name || driveSettings.account_email || 'G').slice(0, 2)}
                   </div>
                 )}
                 <div className="text-left pr-2 flex-1 min-w-0">
                   <div className="text-xs font-bold text-white flex items-center gap-1.5 flex-wrap">
-                    <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0" />
-                    <span className="truncate">{driveSettings.account_name || 'CAST Serviços Técnicos'}</span>
-                    <span className="px-1.5 py-0.2 rounded text-[9px] font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 ml-1">
-                      CONECTADO
+                    <span className={`w-2 h-2 rounded-full shrink-0 ${hasTokenInMemory ? 'bg-emerald-400 animate-pulse' : 'bg-amber-400'}`} />
+                    <span className="truncate">{driveSettings.account_name || 'Conta Google'}</span>
+                    <span className={`px-1.5 py-0.2 rounded text-[9px] font-bold border ml-1 ${hasTokenInMemory ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30' : 'bg-amber-500/20 text-amber-300 border-amber-500/30'}`}>
+                      {hasTokenInMemory ? 'CONECTADO' : 'RECONECTAR'}
                     </span>
                   </div>
                   <div className="text-[11px] text-slate-300 font-mono truncate">
@@ -813,14 +821,43 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
                   type="button"
                   onClick={handleConnectAndSync}
                   disabled={isConnectingDrive}
-                  title="Revalidar autorização com a conta cast.servicostecnicos@gmail.com ou trocar de conta"
+                  title="Revalidar autorização ou trocar conta Google"
                   className="flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-blue-600/20 hover:bg-blue-600/30 text-blue-300 hover:text-white border border-blue-500/30 transition-colors text-xs font-semibold cursor-pointer shrink-0"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isConnectingDrive ? 'animate-spin' : ''}`} />
-                  <span className="hidden sm:inline">Revalidar</span>
+                  <span className="hidden sm:inline">{hasTokenInMemory ? 'Trocar' : 'Reconectar'}</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={handleDisconnectDrive}
+                  title="Desconectar conta Google Drive"
+                  className="flex items-center gap-1 px-2 py-1.5 rounded-xl bg-rose-600/15 hover:bg-rose-600/30 text-rose-300 hover:text-white border border-rose-500/30 transition-colors text-xs font-semibold cursor-pointer shrink-0"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
                 </button>
               </div>
-            ) : null}
+            ) : (
+              <button
+                type="button"
+                onClick={handleConnectAndSync}
+                disabled={isConnectingDrive}
+                className="col-span-2 sm:col-span-auto gsi-material-button flex items-center justify-center gap-2.5 px-4 py-2.5 rounded-xl bg-white hover:bg-slate-100 text-slate-800 font-semibold text-xs shadow-lg border border-slate-200 transition-all cursor-pointer disabled:opacity-60"
+              >
+                <div className="w-4 h-4 shrink-0">
+                  <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
+                    <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                    <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                    <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                    <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                    <path fill="none" d="M0 0h48v48H0z" />
+                  </svg>
+                </div>
+                <span className="gsi-material-button-contents">
+                  {isConnectingDrive ? 'Conectando...' : 'Sign in with Google'}
+                </span>
+              </button>
+            )}
 
             {/* Sync Folders on Drive Button */}
             <button
@@ -863,7 +900,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
               type="button"
               onClick={() => setTokenModalOpen(true)}
               className="w-full sm:w-auto justify-center flex items-center gap-1.5 px-3 py-2.5 rounded-xl border border-amber-500/40 bg-amber-500/10 hover:bg-amber-500/20 text-amber-300 text-xs font-bold uppercase tracking-wider transition-all cursor-pointer text-center"
-              title="Vincular Token de Acesso, Refresh Token ou Conta de Serviço do Google Drive (cast.servicostecnicos@gmail.com)"
+              title="Vincular Token de Acesso, Refresh Token ou Conta de Serviço do Google Drive"
             >
               <Key className="w-3.5 h-3.5 shrink-0" />
               <span className="truncate">Token Manual</span>
@@ -894,7 +931,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
                     Acesso bloqueado: Erro 400 (origin_mismatch) ou Domínio não autorizado
                   </div>
                   <p className="text-slate-300 leading-relaxed">
-                    O Google bloqueou a janela pop-up porque as regras do OAuth 2.0 exigem que a <strong className="text-white">Origem JavaScript</strong> deste app esteja autorizada no Google Cloud Console, <strong className="text-amber-300">OU</strong> você pode vincular a conta do seu servidor (<strong className="text-white">cast.servicostecnicos@gmail.com</strong>) diretamente pelo botão <strong className="text-amber-300">"Token Manual / Servidor"</strong> (dispensa pop-up e funciona imediatamente!).
+                    O Google bloqueou a janela pop-up porque as regras do OAuth 2.0 exigem que a <strong className="text-white">Origem JavaScript</strong> deste app esteja autorizada no Google Cloud Console, <strong className="text-amber-300">OU</strong> você pode vincular sua conta diretamente pelo botão <strong className="text-amber-300">"Token Manual / Servidor"</strong> (dispensa pop-up e funciona imediatamente!).
                   </p>
                   <div className="flex flex-wrap items-center gap-2 pt-1">
                     <span className="text-[11px] text-slate-400 font-semibold">Origem do App (Origin):</span>
@@ -1684,13 +1721,15 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
               <div>
                 <h3 className="text-lg font-bold text-white">Vincular Google Drive do Servidor</h3>
                 <p className="text-xs text-emerald-400 font-semibold">
-                  Conta do Servidor: cast.servicostecnicos@gmail.com
+                  {driveSettings.account_email
+                    ? `Conta Vinculada: ${driveSettings.account_email}`
+                    : 'Conecte sua própria conta Google Drive'}
                 </p>
               </div>
             </div>
 
             <p className="text-xs text-slate-300 leading-relaxed mb-4">
-              Com o Google Drive conectado ao servidor, <strong className="text-white">todas as mídias (fotos e vídeos) enviadas pelos clientes</strong> são salvas automaticamente na pasta do cliente no Google Drive da conta <strong className="text-emerald-300">cast.servicostecnicos@gmail.com</strong>, sem depender de pop-up ou autorização no celular do cliente!
+              Com o Google Drive conectado ao servidor, <strong className="text-white">todas as mídias (fotos e vídeos) enviadas pelos clientes</strong> são salvas automaticamente na pasta correspondente da sua conta Google Drive, sem depender de pop-up ou autorização no celular do cliente!
             </p>
 
             <div className="bg-slate-950/80 border border-slate-800 rounded-2xl p-4 mb-4 text-xs space-y-3">
@@ -1704,8 +1743,8 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
                   <span className="font-bold text-amber-400 block mb-0.5">Opção 1: Token do Google OAuth Playground (Em 1 minuto)</span>
                   <ol className="list-decimal list-inside space-y-1 text-slate-400">
                     <li>Acesse o <a href="https://developers.google.com/oauthplayground" target="_blank" rel="noreferrer" className="text-blue-400 underline font-semibold">Google OAuth Playground <ExternalLink className="w-3 h-3 inline" /></a>.</li>
-                    <li>Em <strong>Step 1</strong>, selecione <strong>Drive API v3</strong> &gt; marque <code>https://www.googleapis.com/auth/drive.file</code>.</li>
-                    <li>Clique em <strong>Authorize APIs</strong> e faça login com <strong className="text-white">cast.servicostecnicos@gmail.com</strong>.</li>
+                    <li>Em <strong>Step 1</strong>, selecione <strong>Drive API v3</strong> &gt; marque <code>https://www.googleapis.com/auth/drive.file</code> e <code>drive.readonly</code>.</li>
+                    <li>Clique em <strong>Authorize APIs</strong> e faça login com a sua conta do Google Drive.</li>
                     <li>Em <strong>Step 2</strong>, clique em <strong>Exchange authorization code for tokens</strong>. Copie o <strong>Access Token</strong> (ou Refresh Token) e cole abaixo.</li>
                   </ol>
                 </div>

@@ -192,9 +192,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
     const t = getCachedToken();
     return Boolean(t && isRealOAuthToken(t));
   });
-  const [driveAccountEmail, setDriveAccountEmail] = useState<string>(() => {
-    return localStorage.getItem('mindoors_drive_account_email') || '';
-  });
+  const [driveAccountEmail, setDriveAccountEmail] = useState<string>('');
   const [isConnectingDrive, setIsConnectingDrive] = useState(false);
   const [driveTokenModalOpen, setDriveTokenModalOpen] = useState(false);
   const [manualDriveTokenInput, setManualDriveTokenInput] = useState('');
@@ -219,8 +217,12 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           if (res.settings.account_email) {
             setDriveAccountEmail(res.settings.account_email);
           }
-          if (res.settings.access_token && isRealOAuthToken(res.settings.access_token)) {
-            setCachedAccessToken(res.settings.access_token);
+          if (
+            res.settings.access_token &&
+            isRealOAuthToken(res.settings.access_token) &&
+            (!res.settings.token_expiry || Date.now() < res.settings.token_expiry)
+          ) {
+            setCachedAccessToken(res.settings.access_token, res.settings.token_expiry);
           }
         }
       }
@@ -231,12 +233,11 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
       (user, token) => {
         if (isRealOAuthToken(token)) {
           setDriveConnected(true);
-          setDriveAccountEmail(user.email || 'cast.servicostecnicos@gmail.com');
+          setDriveAccountEmail(user.email || '');
           setCachedAccessToken(token);
         }
       },
       () => {
-        // Fallback: check if we have in-memory or stored token
         const currentToken = getCachedToken();
         if (currentToken && isRealOAuthToken(currentToken)) {
           setDriveConnected(true);
@@ -291,7 +292,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           const saParsed = JSON.parse(clean);
           const updated = {
             connected: true,
-            account_email: saParsed.client_email || 'cast.servicostecnicos@gmail.com',
+            account_email: saParsed.client_email || undefined,
             account_name: 'Conta de Serviço Google Cloud (Permanente)',
             service_account_json: clean,
           };
@@ -307,7 +308,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
             loadData();
             return;
           } else {
-            showToast('warning', testRes.message || 'Credencial salva no sistema.');
+            showToast('info', testRes.message || 'Credencial salva no sistema.');
             setDriveConnected(true);
             setDriveTokenModalOpen(false);
             loadData();
@@ -324,11 +325,12 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
         await api.updateDriveSettings({
           connected: true,
           refresh_token: clean,
-          account_email: driveAccountEmail || 'cast.servicostecnicos@gmail.com',
+          account_email: driveAccountEmail || undefined,
           account_name: 'Conta Google com Refresh Token',
         });
         const testRes = await api.testDriveConnection();
         setDriveConnected(true);
+        if (testRes.account_email) setDriveAccountEmail(testRes.account_email);
         showToast('success', 'Refresh Token salvo com sucesso! O servidor renovará os tokens automaticamente.');
         setDriveTokenModalOpen(false);
         setManualDriveTokenInput('');
@@ -8104,22 +8106,32 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
                 <div className="flex-grow border-t border-slate-800"></div>
               </div>
 
-              {/* Opção 1: Janela OAuth */}
+              {/* Opção 1: Janela OAuth Firebase + Google Drive */}
               <div>
                 <button
                   type="button"
                   onClick={async () => {
                     await handleConnectDrive();
-                    if (driveConnected) setDriveTokenModalOpen(false);
+                    if (getCachedToken()) setDriveTokenModalOpen(false);
                   }}
                   disabled={isConnectingDrive}
-                  className="w-full py-2.5 px-4 rounded-xl bg-blue-600 hover:bg-blue-500 text-white font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer shadow-md"
+                  className="gsi-material-button w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-800 font-semibold text-xs flex items-center justify-center gap-2.5 transition cursor-pointer shadow-md border border-slate-200 disabled:opacity-60"
                 >
-                  <HardDrive className="h-4 w-4" />
-                  <span>{isConnectingDrive ? 'Conectando...' : 'Conectar via Janela Google'}</span>
+                  <div className="w-4 h-4 shrink-0">
+                    <svg version="1.1" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" style={{ display: 'block' }}>
+                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                      <path fill="none" d="M0 0h48v48H0z" />
+                    </svg>
+                  </div>
+                  <span className="gsi-material-button-contents">
+                    {isConnectingDrive ? 'Conectando...' : 'Sign in with Google'}
+                  </span>
                 </button>
                 <p className="text-[10px] text-slate-400 text-center mt-1">
-                  Requer autorização no navegador e renovação periódica.
+                  Conecta sua conta Google via Firebase Authentication em um clique.
                 </p>
               </div>
 

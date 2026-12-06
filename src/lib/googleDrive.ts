@@ -21,6 +21,11 @@ const firebaseAuthConfig = {
   oAuthClientId: firebaseConfig.oAuthClientId,
 };
 
+export const DRIVE_SCOPES = [
+  'https://www.googleapis.com/auth/drive.file',
+  'https://www.googleapis.com/auth/drive.readonly',
+];
+
 const oauthAppName = 'google-drive-oauth-client';
 const existingOauthApp = getApps().find((a) => a.name === oauthAppName);
 const app = existingOauthApp
@@ -29,8 +34,7 @@ const app = existingOauthApp
 const auth = getAuth(app);
 
 const provider = new GoogleAuthProvider();
-// Google Drive scope for file & folder creation/management
-provider.addScope('https://www.googleapis.com/auth/drive.file');
+DRIVE_SCOPES.forEach((scope) => provider.addScope(scope));
 provider.setCustomParameters({
   prompt: 'select_account',
 });
@@ -38,10 +42,18 @@ provider.setCustomParameters({
 // Flag to track ongoing sign in flow
 let isSigningIn = false;
 
-const STORAGE_TOKEN_KEY = 'mindoors_gdrive_access_token';
-const STORAGE_EXPIRY_KEY = 'mindoors_drive_token_expiry';
-const STORAGE_EMAIL_KEY = 'mindoors_drive_account_email';
-const STORAGE_NAME_KEY = 'mindoors_drive_account_name';
+// In-memory access token cache (never persisted in localStorage/sessionStorage)
+let cachedAccessToken: string | null = null;
+let cachedTokenExpiry: number | null = null;
+
+// Clean up any legacy persisted tokens from earlier builds
+try {
+  if (typeof window !== 'undefined' && window.localStorage) {
+    localStorage.removeItem('mindoors_gdrive_access_token');
+    localStorage.removeItem('mindoors_drive_token_expiry');
+    localStorage.removeItem('google_drive_access_token');
+  }
+} catch {}
 
 export const isRealOAuthToken = (token?: string | null): boolean => {
   if (!token || typeof token !== 'string') return false;
@@ -56,47 +68,13 @@ export const isRealOAuthToken = (token?: string | null): boolean => {
   return true;
 };
 
-// Auto-hydrate access token and expiry from localStorage so session is retained if real
-let cachedAccessToken: string | null = (() => {
-  try {
-    const t = localStorage.getItem(STORAGE_TOKEN_KEY) || localStorage.getItem('google_drive_access_token') || null;
-    if (t && !isRealOAuthToken(t)) {
-      localStorage.removeItem(STORAGE_TOKEN_KEY);
-      localStorage.removeItem('google_drive_access_token');
-      return null;
-    }
-    return t;
-  } catch {
-    return null;
-  }
-})();
-
-let cachedTokenExpiry: number | null = (() => {
-  try {
-    const exp = localStorage.getItem(STORAGE_EXPIRY_KEY);
-    return exp ? Number(exp) : (cachedAccessToken && isRealOAuthToken(cachedAccessToken) ? Date.now() + 3600 * 1000 : null);
-  } catch {
-    return null;
-  }
-})();
-
 export const setCachedAccessToken = (token: string | null, expiry?: number | null) => {
   if (!token || !isRealOAuthToken(token)) {
     cachedAccessToken = null;
     cachedTokenExpiry = null;
-    try {
-      localStorage.removeItem(STORAGE_TOKEN_KEY);
-      localStorage.removeItem(STORAGE_EXPIRY_KEY);
-      localStorage.removeItem('google_drive_access_token');
-    } catch {}
   } else {
     cachedAccessToken = token;
-    cachedTokenExpiry = expiry !== undefined && expiry !== null ? expiry : Date.now() + 3600 * 1000;
-    try {
-      localStorage.setItem(STORAGE_TOKEN_KEY, token);
-      localStorage.setItem('google_drive_access_token', token);
-      localStorage.setItem(STORAGE_EXPIRY_KEY, String(cachedTokenExpiry));
-    } catch {}
+    cachedTokenExpiry = expiry !== undefined && expiry !== null ? expiry : Date.now() + 3500 * 1000;
   }
 };
 
@@ -139,32 +117,24 @@ export interface ClientHierarchyStructure {
 }
 
 /**
- * Initialize Auth State Listener
- * Carrega e emite imediatamente a conta configurada cast.servicostecnicos@gmail.com
+ * Initialize Firebase Auth State Listener for Google Drive
  */
 export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
-  if (cachedAccessToken && isRealOAuthToken(cachedAccessToken) && !isTokenExpired()) {
-    const savedUser: any = {
-      email: localStorage.getItem(STORAGE_EMAIL_KEY) || 'cast.servicostecnicos@gmail.com',
-      displayName: localStorage.getItem(STORAGE_NAME_KEY) || 'Conta Conectada',
-      uid: 'gdrive-oauth-user',
-    };
-    setTimeout(() => {
-      if (onAuthSuccess) onAuthSuccess(savedUser, cachedAccessToken!);
-    }, 20);
-  } else {
-    setTimeout(() => {
-      if (onAuthFailure) onAuthFailure();
-    }, 20);
-  }
-
   return onAuthStateChanged(auth, async (user: User | null) => {
-    if (user && cachedAccessToken && isRealOAuthToken(cachedAccessToken)) {
-      if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
-    } else if (!user && (!cachedAccessToken || !isRealOAuthToken(cachedAccessToken))) {
+    if (user) {
+      if (cachedAccessToken && isRealOAuthToken(cachedAccessToken) && !isTokenExpired()) {
+        if (onAuthSuccess) onAuthSuccess(user, cachedAccessToken);
+      } else if (!isSigningIn) {
+        cachedAccessToken = null;
+        cachedTokenExpiry = null;
+        if (onAuthFailure) onAuthFailure();
+      }
+    } else {
+      cachedAccessToken = null;
+      cachedTokenExpiry = null;
       if (onAuthFailure) onAuthFailure();
     }
   });
@@ -260,8 +230,7 @@ export const googleSignInViaGsi = async (): Promise<{
     try {
       const client = win.google.accounts.oauth2.initTokenClient({
         client_id: clientId,
-        scope:
-          'https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile',
+        scope: `${DRIVE_SCOPES.join(' ')} https://www.googleapis.com/auth/userinfo.email https://www.googleapis.com/auth/userinfo.profile`,
         prompt: 'select_account',
         callback: async (response: any) => {
           if (response.error) {
@@ -365,8 +334,8 @@ export const setManualDriveToken = async (
 
   // Retrieve user profile if possible
   let userProfile: any = {
-    email: 'cast.servicostecnicos@gmail.com',
-    displayName: 'CAST Serviços Técnicos',
+    email: '',
+    displayName: 'Conta Google',
     uid: 'manual-token-user',
   };
 
@@ -406,7 +375,7 @@ export const setManualDriveToken = async (
 };
 
 /**
- * Sign In with Google via Popup to choose Google Drive account
+ * Sign In with Google via Firebase Authentication Popup (with GIS fallback on unlisted domains).
  * Always presents Google's account picker so the user can choose which account to sync with.
  */
 export const googleSignIn = async (): Promise<{
@@ -416,36 +385,47 @@ export const googleSignIn = async (): Promise<{
   try {
     isSigningIn = true;
 
-    // 1. Google Identity Services (GIS) tokenClient provides direct Google Account Picker ("Escolha uma conta")
+    // 1. Primary path: Firebase Auth signInWithPopup (integrated with the applet OAuth client)
     try {
-      const gsiRes = await googleSignInViaGsi();
-      if (gsiRes?.accessToken) {
-        cachedAccessToken = gsiRes.accessToken;
-        setCachedAccessToken(cachedAccessToken, Date.now() + 3500 * 1000);
-        return gsiRes;
-      } else if (gsiRes === null) {
-        // User closed or cancelled account picker
+      provider.setCustomParameters({
+        prompt: 'select_account',
+      });
+      const result = await signInWithPopup(auth, provider);
+      const credential = GoogleAuthProvider.credentialFromResult(result);
+      if (!credential?.accessToken) {
+        throw new Error('Não foi possível obter o token de acesso do Google Drive.');
+      }
+
+      setCachedAccessToken(credential.accessToken, Date.now() + 3500 * 1000);
+      return { user: result.user, accessToken: credential.accessToken };
+    } catch (fbErr: any) {
+      // If user explicitly cancelled/closed popup, return null quietly
+      if (
+        fbErr?.code === 'auth/popup-closed-by-user' ||
+        fbErr?.code === 'auth/cancelled-popup-request' ||
+        fbErr?.message?.includes('popup-closed-by-user')
+      ) {
+        console.warn('Conexão Google Drive cancelada pelo usuário (janela fechada).');
         return null;
       }
-    } catch (gsiErr: any) {
-      console.info('[Google Drive] Tentando popup alternativo após GIS:', gsiErr?.message);
-    }
 
-    // 2. Fallback to Firebase Auth popup with prompt: 'select_account'
-    provider.setCustomParameters({
-      prompt: 'select_account',
-    });
-    const result = await signInWithPopup(auth, provider);
-    const credential = GoogleAuthProvider.credentialFromResult(result);
-    if (!credential?.accessToken) {
-      throw new Error('Não foi possível obter o token de acesso do Google Drive.');
-    }
+      // On custom hosts (e.g. Render) not yet added to Firebase Authorized Domains, try Google Identity Services
+      console.info('[Google Drive] Tentando Google Identity Services após Firebase Auth:', fbErr?.code || fbErr?.message);
+      try {
+        const gsiRes = await googleSignInViaGsi();
+        if (gsiRes?.accessToken) {
+          setCachedAccessToken(gsiRes.accessToken, Date.now() + 3500 * 1000);
+          return gsiRes;
+        } else if (gsiRes === null) {
+          return null;
+        }
+      } catch {
+        // Re-throw the original Firebase Auth error so user gets accurate guidance
+      }
 
-    cachedAccessToken = credential.accessToken;
-    setCachedAccessToken(cachedAccessToken, Date.now() + 3500 * 1000);
-    return { user: result.user, accessToken: cachedAccessToken };
+      throw fbErr;
+    }
   } catch (error: any) {
-    // If the user closed the popup or it was cancelled, handle gracefully without alarming error
     if (
       error?.code === 'auth/popup-closed-by-user' ||
       error?.code === 'auth/cancelled-popup-request' ||
@@ -455,7 +435,6 @@ export const googleSignIn = async (): Promise<{
       return null;
     }
 
-    // If Firebase Auth throws unauthorized domain, try GIS once more if available
     if (
       error?.code === 'auth/unauthorized-domain' ||
       error?.message?.includes('unauthorized-domain')
@@ -497,7 +476,8 @@ export const getCachedToken = (): string | null => {
 };
 
 export const hasActiveSession = (): boolean => {
-  return true;
+  const token = getCachedToken();
+  return Boolean(token && isRealOAuthToken(token));
 };
 
 export const requestGoogleLogin = googleSignIn;
@@ -510,8 +490,11 @@ export const logoutGoogle = async () => {
   cachedAccessToken = null;
   cachedTokenExpiry = null;
   try {
-    localStorage.removeItem(STORAGE_TOKEN_KEY);
-    localStorage.removeItem(STORAGE_EXPIRY_KEY);
+    localStorage.removeItem('mindoors_gdrive_access_token');
+    localStorage.removeItem('mindoors_drive_token_expiry');
+    localStorage.removeItem('google_drive_access_token');
+    localStorage.removeItem('mindoors_drive_account_email');
+    localStorage.removeItem('mindoors_drive_account_name');
   } catch {}
 };
 

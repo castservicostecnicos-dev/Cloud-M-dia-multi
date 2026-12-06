@@ -9,7 +9,5 @@ services:
     envVars:
       - key: NODE_ENV
         value: production
-      - key: PORT
-        value: 3000
       - key: NODE_VERSION
-        value: 20.18.0
+        value: "22"
