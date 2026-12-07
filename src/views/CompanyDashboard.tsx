@@ -2093,13 +2093,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
         }
 
         const totalFiles = selectedDeviceFiles.length;
-        const currentToken =
-          getCachedToken() ||
-          (typeof localStorage !== 'undefined'
-            ? localStorage.getItem('mindoors_gdrive_access_token') ||
-              localStorage.getItem('google_drive_access_token')
-            : undefined) ||
-          undefined;
+        const currentToken = getCachedToken() || undefined;
 
         const readFileDataUrl = (file: File): Promise<string> =>
           new Promise((resolve, reject) => {

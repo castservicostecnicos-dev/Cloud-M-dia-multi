@@ -937,15 +937,10 @@ export const api = {
       }
     }
 
-    const rawToken =
-      clientDriveToken ||
-      localStorage.getItem('mindoors_gdrive_access_token') ||
-      localStorage.getItem('google_drive_access_token') ||
-      sessionStorage.getItem('mindoors_gdrive_access_token') ||
-      undefined;
+    const rawToken = clientDriveToken || getInMemoryDriveToken() || undefined;
 
     const storedDriveToken =
-      rawToken && rawToken !== 'cast-persistent-drive-session' && rawToken.length >= 20
+      rawToken && isRealOAuthToken(rawToken)
         ? rawToken
         : undefined;
 
