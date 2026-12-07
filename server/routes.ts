@@ -2541,7 +2541,7 @@ apiRouter.post('/upload/chunk', requireAuth, async (req: AuthenticatedRequest, r
         }
       }
 
-      saveMediaBinaryToFirestore(uniqueName, mimeType || (isVideo ? 'video/mp4' : 'application/octet-stream'), fullBuffer).catch(() => {});
+      // Disk + optional small-asset fallback after checking Google Drive / R2
 
       let finalUrl = `/uploads/${uniqueName}`;
       let r2Url: string | undefined = undefined;
@@ -2580,6 +2580,7 @@ apiRouter.post('/upload/chunk', requireAuth, async (req: AuthenticatedRequest, r
             console.log('[Google Drive Photo Bucket] Foto enviada com sucesso no chunked upload:', driveFileId);
           }
         } catch (driveErr: any) {
+          serverDriveFolderCache.clear();
           console.warn('[Google Drive Photo Bucket] Falha ao enviar para o Drive:', driveErr.message);
         }
       }
@@ -2598,6 +2599,10 @@ apiRouter.post('/upload/chunk', requireAuth, async (req: AuthenticatedRequest, r
         } catch (r2Err: any) {
           console.warn('[Cloudflare R2] Falha no upload automático (mantendo cópia local):', r2Err.message);
         }
+      }
+
+      if (!driveFileId && !r2Url && fullBuffer.length <= 2 * 1024 * 1024) {
+        saveMediaBinaryToFirestore(uniqueName, mimeType || (isVideo ? 'video/mp4' : 'application/octet-stream'), fullBuffer).catch(() => {});
       }
 
       return res.json({
@@ -2672,7 +2677,7 @@ apiRouter.post('/upload', requireAuth, async (req: AuthenticatedRequest, res) =>
 
     const buffer = Buffer.from(base64Data, 'base64');
     fs.writeFileSync(filePath, buffer);
-    saveMediaBinaryToFirestore(uniqueName, mimeType || 'application/octet-stream', buffer).catch(() => {});
+    // Disk cache saved; Firestore small fallback runs only if Drive/R2 do not store it
 
     const isVideo =
       detectedExt === 'mp4' ||
@@ -2718,6 +2723,7 @@ apiRouter.post('/upload', requireAuth, async (req: AuthenticatedRequest, res) =>
           console.log('[Google Drive Photo Bucket] Foto enviada com sucesso no direct upload:', driveFileId);
         }
       } catch (driveErr: any) {
+        serverDriveFolderCache.clear();
         console.warn('[Google Drive Photo Bucket] Falha ao enviar para o Drive:', driveErr.message);
       }
     }
@@ -2736,6 +2742,10 @@ apiRouter.post('/upload', requireAuth, async (req: AuthenticatedRequest, res) =>
       } catch (r2Err: any) {
         console.warn('[Cloudflare R2] Falha no upload automático (mantendo cópia local):', r2Err.message);
       }
+    }
+
+    if (!driveFileId && !r2Url && buffer.length <= 2 * 1024 * 1024) {
+      saveMediaBinaryToFirestore(uniqueName, mimeType || 'application/octet-stream', buffer).catch(() => {});
     }
 
     res.json({
@@ -4382,7 +4392,7 @@ apiRouter.post('/player/proof-of-play', (req, res) => {
     data.proof_of_play_logs = data.proof_of_play_logs.slice(-5000);
   }
 
-  db.persist();
+  db.persistLocalOnly();
   res.status(201).json({ status: 'ok', logId: newLog.id });
 });
 
@@ -4616,10 +4626,6 @@ apiRouter.get('/player/active-call', (req, res) => {
   }
 
   const activeCall = realtimeHub.getActiveCall(lookupTarget);
-  if (!activeCall) {
-    // Trigger throttled background sync (non-blocking) in case another server instance saved a call
-    void db.syncFromFirestore().catch(() => {});
-  }
 
   const companyId = ((req.query.companyId as string)?.trim()) || resolvedPlayer?.company_id;
   const activePlaylist = resolvedPlayer?.playlist_id
@@ -5134,17 +5140,28 @@ async function serverCreateDriveFolder(token: string, folderName: string, parent
   return await res.json() as any;
 }
 
+const serverDriveFolderCache = new Map<string, { folder: { id: string; name: string; webViewLink?: string }; cachedAt: number }>();
+const SERVER_FOLDER_CACHE_TTL_MS = 15 * 60 * 1000;
+
 async function serverGetOrCreateFolder(token: string, folderName: string, parentId?: string) {
+  const cacheKey = `${parentId || 'ROOT'}::${folderName.trim()}`;
+  const cached = serverDriveFolderCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < SERVER_FOLDER_CACHE_TTL_MS) {
+    return cached.folder;
+  }
   const existing = await serverFindDriveFolder(token, folderName, parentId);
-  if (existing) return existing;
-  return await serverCreateDriveFolder(token, folderName, parentId);
+  const folder = existing || (await serverCreateDriveFolder(token, folderName, parentId));
+  serverDriveFolderCache.set(cacheKey, { folder, cachedAt: Date.now() });
+  return folder;
 }
 
 async function serverEnsureClientFolders(token: string, clientName: string, rootName = 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA') {
   const root = await serverGetOrCreateFolder(token, rootName);
   const clientFolder = await serverGetOrCreateFolder(token, clientName.trim(), root.id);
-  const photosFolder = await serverGetOrCreateFolder(token, '📸 Fotos com Código Único', clientFolder.id);
-  const documentsFolder = await serverGetOrCreateFolder(token, '📄 Documentos e Arquivos', clientFolder.id);
+  const [photosFolder, documentsFolder] = await Promise.all([
+    serverGetOrCreateFolder(token, '📸 Fotos com Código Único', clientFolder.id),
+    serverGetOrCreateFolder(token, '📄 Documentos e Arquivos', clientFolder.id),
+  ]);
   return { root, clientFolder, photosFolder, documentsFolder };
 }
 
@@ -6554,7 +6571,6 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
       uniqueLocalName = `media-${Date.now()}-${safeBaseName}.${detectedExt}`;
       const filePath = path.join(uploadsDir, uniqueLocalName);
       fs.writeFileSync(filePath, buffer);
-      saveMediaBinaryToFirestore(uniqueLocalName, mimeType || 'application/octet-stream', buffer).catch(() => {});
     }
 
     const isVideo =
@@ -6583,7 +6599,6 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
       } catch (vidErr) {
         console.warn('[Media Upload] Video optimization fallback:', vidErr);
       }
-      saveMediaBinaryToFirestore(uniqueLocalName, 'video/mp4', buffer).catch(() => {});
     } else if (isVideo) {
       detectedExt = 'mp4';
       mimeType = 'video/mp4';
@@ -6718,6 +6733,10 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
           console.warn('[Cloudflare R2] Falha ao enviar mídia da empresa para R2:', r2Err.message);
         }
       }
+    }
+
+    if (!mediaSavedToDrive && !r2PublicUrl && buffer.length <= 2 * 1024 * 1024) {
+      saveMediaBinaryToFirestore(uniqueLocalName, mimeType || (isPhoto ? 'image/jpeg' : 'video/mp4'), buffer).catch(() => {});
     }
 
     const now = new Date().toISOString();

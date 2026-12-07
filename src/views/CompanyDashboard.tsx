@@ -69,7 +69,7 @@ import { MediaThumbnail } from '../components/MediaThumbnail';
 import { MediaPreviewModal } from '../components/MediaPreviewModal';
 import { PlayerDiagnosticView, DiagnosticPlayerData } from '../components/PlayerDiagnosticView';
 import { CloudflareR2ConfigModal } from '../components/CloudflareR2ConfigModal';
-import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken } from '../lib/googleDrive';
+import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken, hasActiveSession } from '../lib/googleDrive';
 import { registerBackHandler } from '../lib/backNavigation';
 import { saveIndexedDbMedia, deleteIndexedDbMedia } from '../lib/indexedDbMedia';
 
@@ -249,7 +249,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
     };
   }, []);
 
-  const handleConnectDrive = async () => {
+  const handleConnectDrive = async (): Promise<string | null> => {
     try {
       setIsConnectingDrive(true);
       const res = await googleSignIn();
@@ -264,7 +264,9 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           account_name: res.user.displayName || undefined,
         }).catch(() => {});
         showToast('success', `Google Drive conectado com sucesso: ${res.user.email || 'sua conta'}!`);
+        return res.accessToken;
       }
+      return null;
     } catch (err: any) {
       if (err?.code === 'auth/unauthorized-domain' || err?.message?.includes('unauthorized-domain')) {
         setDriveTokenModalOpen(true);
@@ -272,6 +274,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
       } else if (err?.code !== 'auth/popup-closed-by-user' && !err?.message?.includes('popup-closed-by-user')) {
         showToast('error', err.message || 'Falha ao conectar Google Drive.');
       }
+      return null;
     } finally {
       setIsConnectingDrive(false);
     }
@@ -1013,7 +1016,10 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
       api.getDriveSettings().then((res) => {
         if (res?.settings?.connected) {
           setDriveConnected(true);
-          if (res.settings.account_email) setDriveAccountEmail(res.settings.account_email);
+          setDriveAccountEmail(res.settings.account_email || '');
+        } else if (!hasActiveSession()) {
+          setDriveConnected(false);
+          setDriveAccountEmail('');
         }
       }).catch(() => {});
     } catch (err: any) {
@@ -1050,7 +1056,11 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
   const handleSyncDriveMedia = async () => {
     setIsSyncingDriveMedia(true);
     try {
-      showToast('info', 'Sincronizando biblioteca de mídias na nuvem...');
+      if (!hasActiveSession() && !driveConnected) {
+        const token = await handleConnectDrive();
+        if (!token) return;
+      }
+      showToast('info', 'Sincronizando biblioteca de mídias no Google Drive...');
       const res = await api.scanAndImportDriveMedia().catch(() => null);
       await loadData();
       showToast('success', res?.message || 'Biblioteca de mídias sincronizada com sucesso!');
@@ -4099,22 +4109,41 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
                 </div>
               </div>
 
-              <div className="flex items-center gap-3 bg-slate-900/80 border border-slate-800 px-4 py-2 rounded-xl">
+              <div className="flex items-center gap-3 bg-slate-900/80 border border-slate-800 px-3 sm:px-4 py-2 rounded-xl flex-wrap">
                 <div>
                   <span className="text-[10px] text-slate-400 uppercase font-bold tracking-wider block">Mídias Utilizadas</span>
                   <span className="text-sm font-bold text-white">
                     {mediaList.length} <span className="text-xs text-slate-400 font-normal">/ {effectiveMaxMedia}</span>
                   </span>
                 </div>
-                <div className="h-8 w-px bg-slate-700 mx-1" />
-                <div
-                  className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-emerald-950/80 border border-emerald-600/80 text-emerald-300 text-[11px] font-semibold shadow-xs"
-                  title="Armazenamento e sincronização em nuvem ativos entre todos os seus dispositivos e telas"
-                >
-                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <Cloud className="h-3.5 w-3.5 text-emerald-400" />
-                  <span>Sincronização em Nuvem Ativa</span>
-                </div>
+                <div className="h-8 w-px bg-slate-700 mx-1 hidden sm:block" />
+                {hasActiveSession() || driveConnected ? (
+                  <button
+                    type="button"
+                    onClick={() => setDriveTokenModalOpen(true)}
+                    className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-emerald-950/80 border border-emerald-600/80 hover:bg-emerald-900/80 text-emerald-300 text-[11px] font-semibold shadow-xs transition cursor-pointer"
+                    title="Google Drive conectado — clique para gerenciar ou trocar a conta"
+                  >
+                    <Cloud className="h-3.5 w-3.5 text-emerald-400" />
+                    <span>Drive: {driveAccountEmail || 'Conectado'}</span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={handleConnectDrive}
+                    disabled={isConnectingDrive}
+                    className="gsi-material-button inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 font-semibold text-xs shadow-sm border border-slate-200 transition cursor-pointer disabled:opacity-60"
+                    title="Conecte seu Google Drive em 1 clique para salvar fotos e vídeos"
+                  >
+                    <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 48 48">
+                      <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                      <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                      <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                      <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                    </svg>
+                    <span>{isConnectingDrive ? 'Conectando...' : 'Conectar Google Drive'}</span>
+                  </button>
+                )}
               </div>
             </div>
 
@@ -6339,7 +6368,45 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
 
                 {/* 1. SELEÇÃO DO ARQUIVO DO DISPOSITIVO */}
               {mediaSourceType === 'device' && (
-                <div>
+                <div className="space-y-3">
+                  {/* Barra rápida 1-clique do Google Drive direto no modal de upload */}
+                  {hasActiveSession() || driveConnected ? (
+                    <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-emerald-950/40 border border-emerald-700/50 text-[11px] text-emerald-200">
+                      <span className="flex items-center gap-1.5 truncate">
+                        <Cloud className="h-3.5 w-3.5 text-emerald-400 shrink-0" />
+                        <span className="truncate">
+                          Google Drive ativo ({driveAccountEmail || 'Conectado'}) — fotos salvas direto na nuvem
+                        </span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={handleConnectDrive}
+                        disabled={isConnectingDrive}
+                        className="text-emerald-300 hover:text-white underline shrink-0 cursor-pointer"
+                      >
+                        Trocar
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 px-3 py-2.5 rounded-lg bg-blue-950/40 border border-blue-700/50 text-[11px] text-blue-200">
+                      <span>Conecte sua conta Google em 1 clique para salvar fotos e vídeos no Drive:</span>
+                      <button
+                        type="button"
+                        onClick={handleConnectDrive}
+                        disabled={isConnectingDrive}
+                        className="gsi-material-button inline-flex items-center justify-center gap-2 px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 text-slate-800 font-semibold text-xs shadow-sm border border-slate-200 transition cursor-pointer shrink-0 disabled:opacity-60"
+                      >
+                        <svg className="w-3.5 h-3.5 shrink-0" viewBox="0 0 48 48">
+                          <path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z" />
+                          <path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z" />
+                          <path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z" />
+                          <path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z" />
+                        </svg>
+                        <span>{isConnectingDrive ? 'Conectando...' : 'Sign in with Google'}</span>
+                      </button>
+                    </div>
+                  )}
+
                   <label className="block font-semibold text-slate-300 mb-1.5">
                     Arquivo do Computador ou Celular *
                   </label>
@@ -8068,45 +8135,14 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Destaque Solução Definitiva: Cloudflare R2 */}
-              <div className="p-4 rounded-xl bg-gradient-to-br from-orange-950/40 via-amber-950/20 to-slate-900 border border-orange-500/40 text-xs text-orange-200 space-y-2.5">
-                <div className="flex items-start gap-2.5">
-                  <div className="p-1.5 rounded-lg bg-orange-600/20 text-orange-400 shrink-0 mt-0.5">
-                    <Cloud className="h-4 w-4" />
-                  </div>
-                  <div>
-                    <h4 className="font-bold text-white text-sm">💡 Solução Definitiva: Cloudflare R2 / S3</h4>
-                    <p className="text-[11px] text-orange-200/90 mt-1 leading-relaxed">
-                      O Google Drive possui tokens que expiram a cada 60 minutos e bloqueia streaming contínuo em Smart TVs. Para uma nuvem definitiva sem custos de tráfego, sem expiração de login e compatível com 100% dos reprodutores, recomendamos o <strong>Cloudflare R2</strong> (10 GB grátis permanentes).
-                    </p>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDriveTokenModalOpen(false);
-                    setR2ModalOpen(true);
-                  }}
-                  className="w-full py-2 px-3 rounded-lg bg-orange-600 hover:bg-orange-500 text-white font-bold text-xs flex items-center justify-center gap-2 transition cursor-pointer shadow-sm"
-                >
-                  <Cloud className="h-3.5 w-3.5" />
-                  <span>Configurar Cloudflare R2 (Recomendado)</span>
-                </button>
-              </div>
-
-              <div className="relative flex py-1 items-center">
-                <div className="flex-grow border-t border-slate-800"></div>
-                <span className="flex-shrink mx-3 text-[11px] text-slate-500 uppercase font-semibold">ou conectar Google Drive</span>
-                <div className="flex-grow border-t border-slate-800"></div>
-              </div>
-
-              {/* Opção 1: Janela OAuth Firebase + Google Drive */}
-              <div>
+              {/* Opção 1: Janela OAuth Firebase + Google Drive (Em Destaque no Topo) */}
+              <div className="p-4 rounded-xl bg-blue-950/30 border border-blue-500/40 space-y-2.5">
+                <p className="text-xs font-bold text-white">Conexão Rápida com Google Drive (1 clique)</p>
                 <button
                   type="button"
                   onClick={async () => {
-                    await handleConnectDrive();
-                    if (getCachedToken()) setDriveTokenModalOpen(false);
+                    const tok = await handleConnectDrive();
+                    if (tok || getCachedToken()) setDriveTokenModalOpen(false);
                   }}
                   disabled={isConnectingDrive}
                   className="gsi-material-button w-full py-2.5 px-4 rounded-xl bg-white hover:bg-slate-100 text-slate-800 font-semibold text-xs flex items-center justify-center gap-2.5 transition cursor-pointer shadow-md border border-slate-200 disabled:opacity-60"
@@ -8124,9 +8160,26 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
                     {isConnectingDrive ? 'Conectando...' : 'Sign in with Google'}
                   </span>
                 </button>
-                <p className="text-[10px] text-slate-400 text-center mt-1">
-                  Conecta sua conta Google via Firebase Authentication em um clique.
+                <p className="text-[11px] text-slate-300 text-center">
+                  Escolha sua conta Google para salvar fotos e vídeos direto no seu Drive.
                 </p>
+              </div>
+
+              {/* Opcional: Cloudflare R2 */}
+              <div className="p-3.5 rounded-xl bg-slate-800/60 border border-slate-700/80 text-xs text-slate-300 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-white">Alternativa 24/7: Cloudflare R2 (10 GB grátis)</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDriveTokenModalOpen(false);
+                      setR2ModalOpen(true);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-orange-600/80 hover:bg-orange-500 text-white font-semibold text-[11px] transition cursor-pointer shrink-0"
+                  >
+                    Configurar R2
+                  </button>
+                </div>
               </div>
 
               {/* Opção 2: Credencial Permanente (Conta de Serviço JSON ou Refresh Token) */}

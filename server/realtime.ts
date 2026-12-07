@@ -252,7 +252,7 @@ class RealtimeHub {
     const wasOffline = Date.now() - previousLastSeen > 45000;
 
     player.last_seen = new Date().toISOString();
-    db.persist();
+    db.persistLocalOnly();
 
     if (wasOffline) {
       this.broadcastPlayerStatus(player.id, player.company_id, true);
@@ -274,7 +274,7 @@ class RealtimeHub {
     if (!player) return false;
 
     player.last_seen = null as any;
-    db.persist();
+    db.persistLocalOnly();
     this.broadcastPlayerStatus(player.id, player.company_id, false);
     return true;
   }

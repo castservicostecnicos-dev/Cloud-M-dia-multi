@@ -196,11 +196,7 @@ export async function saveIndexedDbMedia(
   }
 
   if (!options?.skipCloudSync) {
-    // Backup to cloud chunks so other devices (e.g. PC logging into same account) can access it
     saveMediaBinaryToFirestoreCloud(cleanId, dataUrl).catch(() => {});
-    if (secondaryFilename && secondaryFilename !== cleanId) {
-      saveMediaBinaryToFirestoreCloud(secondaryFilename, dataUrl).catch(() => {});
-    }
   }
 }
 
@@ -218,8 +214,8 @@ export async function saveMediaBinaryToFirestoreCloud(keyOrId: string, dataUrl: 
     const mimeType = mimeMatch ? mimeMatch[1] : 'application/octet-stream';
     const base64Data = parts[1];
 
-    // Limit Firestore binary chunking to files <= 35 MB
-    if (base64Data.length > 35 * 1024 * 1024) return false;
+    // Limit Firestore fallback binary chunking to small images <= 2 MB (larger files rely on Drive / R2)
+    if (base64Data.length > 2 * 1024 * 1024) return false;
 
     const fs = getClientFirestore();
     const CHUNK_LEN = 700000; // ~700 KB per Firestore doc (well under 1 MB limit)

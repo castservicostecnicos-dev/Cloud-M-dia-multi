@@ -123,6 +123,8 @@ export const initAuth = (
   onAuthSuccess?: (user: User, token: string) => void,
   onAuthFailure?: () => void
 ) => {
+  // Preload Google Identity Services quietly for instant popup fallback if needed
+  loadGoogleGsiScript().catch(() => {});
   return onAuthStateChanged(auth, async (user: User | null) => {
     if (user) {
       if (cachedAccessToken && isRealOAuthToken(cachedAccessToken) && !isTokenExpired()) {
@@ -489,6 +491,7 @@ export const logoutGoogle = async () => {
   await signOut(auth).catch(() => {});
   cachedAccessToken = null;
   cachedTokenExpiry = null;
+  clientFolderCache.clear();
   try {
     localStorage.removeItem('mindoors_gdrive_access_token');
     localStorage.removeItem('mindoors_drive_token_expiry');
@@ -504,6 +507,8 @@ export const logoutGoogle = async () => {
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3/files';
+const FOLDER_CACHE_TTL_MS = 15 * 60 * 1000;
+const clientFolderCache = new Map<string, { folder: DriveFolderResult; cachedAt: number }>();
 
 /**
  * Search for an existing folder or file by name and parent
@@ -610,18 +615,23 @@ export const getOrCreateDriveFolder = async (
   folderName: string,
   parentId?: string
 ): Promise<DriveFolderResult> => {
-  const existing = await findDriveFolder(accessToken, folderName, parentId);
-  if (existing) {
-    return existing;
+  const cacheKey = `${parentId || 'ROOT'}::${folderName.trim()}`;
+  const cached = clientFolderCache.get(cacheKey);
+  if (cached && Date.now() - cached.cachedAt < FOLDER_CACHE_TTL_MS) {
+    return cached.folder;
   }
-  return await createDriveFolder(accessToken, folderName, parentId);
+
+  const existing = await findDriveFolder(accessToken, folderName, parentId);
+  const folder = existing || (await createDriveFolder(accessToken, folderName, parentId));
+  clientFolderCache.set(cacheKey, { folder, cachedAt: Date.now() });
+  return folder;
 };
 
 /**
  * Automatically builds and ensures the folder hierarchy for a Client (Empresa):
  * 1. Root: [MÍDIA INDOOR - ARQUIVOS DO SISTEMA]
  * 2. Pasta do Cliente: {clientName}
- * 3. Subpastas separadoras por categoria:
+ * 3. Subpastas separadoras por categoria (em paralelo):
  *    - 📸 Fotos com Código Único
  *    - 📄 Documentos e Arquivos
  */
@@ -641,17 +651,11 @@ export const ensureClientFolders = async (
     rootFolder.id
   );
 
-  // 3. Pastas separadoras por categoria dentro da pasta do cliente (executadas sequencialmente)
-  const photosFolder = await getOrCreateDriveFolder(
-    accessToken,
-    '📸 Fotos com Código Único',
-    clientFolder.id
-  );
-  const documentsFolder = await getOrCreateDriveFolder(
-    accessToken,
-    '📄 Documentos e Arquivos',
-    clientFolder.id
-  );
+  // 3. Pastas separadoras por categoria em paralelo para agilizar uploads
+  const [photosFolder, documentsFolder] = await Promise.all([
+    getOrCreateDriveFolder(accessToken, '📸 Fotos com Código Único', clientFolder.id),
+    getOrCreateDriveFolder(accessToken, '📄 Documentos e Arquivos', clientFolder.id),
+  ]);
 
   return {
     rootFolder,

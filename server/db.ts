@@ -1178,10 +1178,10 @@ class DatabaseStore {
   public async syncFromFirestore(force = false): Promise<boolean> {
     const now = Date.now();
     if (this.syncInProgress) return false;
-    if (!force && now - this.lastLocalMutationAt < 5000) {
+    if (!force && now - this.lastLocalMutationAt < 15000) {
       return false;
     }
-    if (!force && now - this.lastSyncFromFirestoreTime < 8000) {
+    if (!force && now - this.lastSyncFromFirestoreTime < 180000) {
       return false;
     }
     this.syncInProgress = true;
@@ -1311,6 +1311,15 @@ class DatabaseStore {
 
   public persist() {
     this.save();
+  }
+
+  public persistLocalOnly() {
+    this.lastLocalMutationAt = Date.now();
+    try {
+      fs.writeFileSync(dbPath, JSON.stringify(this.data, null, 2), 'utf-8');
+    } catch (err) {
+      console.error('Error saving local db file:', err);
+    }
   }
 
   private createInitialData(): DatabaseSchema {

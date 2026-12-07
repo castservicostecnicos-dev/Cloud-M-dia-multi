@@ -44,14 +44,17 @@ export type FirestoreLoadResult =
 
 let quotaExceeded = false;
 let quotaExceededCooldownUntil = 0;
-const QUOTA_COOLDOWN_MS = 15 * 60 * 1000; // 15-minute backoff before rechecking cloud
+const QUOTA_COOLDOWN_MS = 60 * 60 * 1000; // 60-minute backoff before rechecking cloud
+let lastSyncedPayloadHash = '';
 
 export function isQuotaExceededError(err: any): boolean {
   const msg = String(err?.message || err || '').toLowerCase();
   return (
     msg.includes('quota exceeded') ||
     msg.includes('quota limit exceeded') ||
+    msg.includes('free daily') ||
     msg.includes('free daily read units') ||
+    msg.includes('free daily write units') ||
     msg.includes('resource_exhausted')
   );
 }
@@ -237,6 +240,11 @@ async function performFirestoreWrite(sanitized: any, seq: number): Promise<boole
 
   try {
     const targetDoc = doc(db, 'app_data', FIRESTORE_DOCUMENT_ID);
+    const serialized = JSON.stringify(sanitized);
+    if (serialized === lastSyncedPayloadHash) {
+      lastCompletedWriteSeq = Math.max(lastCompletedWriteSeq, seq);
+      return true;
+    }
     const now = new Date().toISOString();
 
     await withTimeout(
@@ -251,12 +259,13 @@ async function performFirestoreWrite(sanitized: any, seq: number): Promise<boole
           playlists: sanitized.playlists?.length || 0,
           media: sanitized.media?.length || 0,
         },
-        data: JSON.stringify(sanitized),
+        data: serialized,
       }),
       4500,
       'Firestore write'
     );
 
+    lastSyncedPayloadHash = serialized;
     lastCompletedWriteSeq = Math.max(lastCompletedWriteSeq, seq);
     lastSyncTimestamp = now;
     lastSyncError = null;
@@ -350,7 +359,7 @@ export function queueFirestoreSync(data: any) {
     if (pendingDataToSync && isSyncEnabled) {
       queueFirestoreSync(pendingDataToSync);
     }
-  }, 1000);
+  }, 15000);
 }
 
 export async function flushFirestoreSyncIfPending(): Promise<boolean> {
@@ -397,8 +406,8 @@ export async function saveMediaBinaryToFirestore(
   const db = getFirestoreDb();
   if (!db) return false;
 
-  // Limit Firestore binary chunking to files <= 35 MB (larger videos rely on Google Drive or disk)
-  if (buffer.length > 35 * 1024 * 1024) {
+  // Limit Firestore binary chunking to small assets <= 2 MB when Drive/R2 are unavailable (prevents quota burn)
+  if (buffer.length > 2 * 1024 * 1024) {
     return false;
   }
 
