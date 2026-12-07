@@ -10,6 +10,7 @@ import {
   flushFirestoreSyncIfPending,
 } from './firestore.js';
 import { R2Settings } from '../src/types';
+import initialSnapshotData from '../src/lib/initialDataSnapshot.json';
 
 export interface User {
   id: string;
@@ -1323,6 +1324,17 @@ class DatabaseStore {
   }
 
   private createInitialData(): DatabaseSchema {
+    try {
+      const snap = initialSnapshotData as unknown as DatabaseSchema;
+      if (snap && Array.isArray(snap.companies) && snap.companies.length > 0 && Array.isArray(snap.users)) {
+        const cloned = JSON.parse(JSON.stringify(snap)) as DatabaseSchema;
+        cloned.sessions = [];
+        return cloned;
+      }
+    } catch (e) {
+      console.warn('[DatabaseStore] Failed to load initialDataSnapshot fallback, using minimal demo:', e);
+    }
+
     const now = new Date().toISOString();
     const adminPass = hashPassword(process.env.ADMIN_INITIAL_PASSWORD || 'Admin@123456');
     const demoPass = hashPassword('123456');

@@ -45,6 +45,24 @@ let isSigningIn = false;
 // In-memory access token cache (never persisted in localStorage/sessionStorage)
 let cachedAccessToken: string | null = null;
 let cachedTokenExpiry: number | null = null;
+let customOAuthClientId: string | null = null;
+
+export const setCustomOAuthClientId = (clientId?: string | null) => {
+  const clean = typeof clientId === 'string' ? clientId.trim() : '';
+  customOAuthClientId = clean || null;
+};
+
+export const getCustomOAuthClientId = (): string | null => {
+  const envClientId =
+    typeof import.meta !== 'undefined' && (import.meta as any).env?.VITE_GOOGLE_CLIENT_ID
+      ? String((import.meta as any).env.VITE_GOOGLE_CLIENT_ID).trim()
+      : '';
+  return customOAuthClientId || envClientId || null;
+};
+
+export const getEffectiveOAuthClientId = (): string => {
+  return getCustomOAuthClientId() || firebaseAuthConfig.oAuthClientId;
+};
 
 // Clean up any legacy persisted tokens from earlier builds
 try {
@@ -215,12 +233,12 @@ const loadGoogleGsiScript = (): Promise<void> => {
  * Direct Google OAuth 2.0 Sign-In via Google Identity Services (GIS).
  * Does not depend on Firebase Auth authorized domains, working seamlessly on any domain.
  */
-export const googleSignInViaGsi = async (): Promise<{
+export const googleSignInViaGsi = async (overrideClientId?: string): Promise<{
   user: User;
   accessToken: string;
 } | null> => {
   await loadGoogleGsiScript();
-  const clientId = firebaseAuthConfig.oAuthClientId;
+  const clientId = (overrideClientId && overrideClientId.trim()) || getEffectiveOAuthClientId();
 
   return new Promise((resolve, reject) => {
     const win = window as any;
@@ -386,6 +404,16 @@ export const googleSignIn = async (): Promise<{
 } | null> => {
   try {
     isSigningIn = true;
+
+    // 0. If the user configured their own OAuth Client ID, go directly via GIS using their own project
+    const ownClientId = getCustomOAuthClientId();
+    if (ownClientId) {
+      const gsiDirect = await googleSignInViaGsi(ownClientId);
+      if (gsiDirect?.accessToken) {
+        setCachedAccessToken(gsiDirect.accessToken, Date.now() + 3500 * 1000);
+      }
+      return gsiDirect;
+    }
 
     // 1. Primary path: Firebase Auth signInWithPopup (integrated with the applet OAuth client)
     try {

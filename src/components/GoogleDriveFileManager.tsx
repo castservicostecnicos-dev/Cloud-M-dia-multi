@@ -37,6 +37,7 @@ import {
   setCachedAccessToken,
   hasActiveSession,
   setManualDriveToken,
+  setCustomOAuthClientId,
 } from '../lib/googleDrive';
 
 interface GoogleDriveFileManagerProps {
@@ -130,6 +131,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
   const [unauthorizedDomainModalOpen, setUnauthorizedDomainModalOpen] = useState(false);
   const [tokenModalOpen, setTokenModalOpen] = useState(false);
   const [manualTokenInput, setManualTokenInput] = useState('');
+  const [customClientIdInput, setCustomClientIdInput] = useState('');
   const [isValidatingManualToken, setIsValidatingManualToken] = useState(false);
   const [copiedDomain, setCopiedDomain] = useState(false);
 
@@ -152,6 +154,10 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
           root_folder_name: srv.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA',
         };
         setDriveSettings(cleanSettings);
+        if (cleanSettings.client_id) {
+          setCustomOAuthClientId(cleanSettings.client_id);
+          setCustomClientIdInput(cleanSettings.client_id);
+        }
 
         if (
           cleanSettings.access_token &&
@@ -1776,14 +1782,39 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
                   </p>
                 </div>
 
-                <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800">
-                  <span className="font-bold text-purple-400 block mb-0.5">Opção 3: Corrigir o "Erro 400: origin_mismatch" do Pop-up</span>
-                  <p className="text-slate-400 mb-1">
-                    No Google Cloud Console, acesse <strong>APIs e Serviços &gt; Credenciais</strong>, clique no seu <strong>ID de cliente OAuth 2.0</strong> e adicione nas <strong>"Origens JavaScript autorizadas"</strong>:
+                <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
+                  <span className="font-bold text-purple-400 block">Opção 3: Usar seu próprio Client ID do Google Cloud (sem erro de acesso/origin_mismatch)</span>
+                  <p className="text-slate-400">
+                    Crie um projeto seu no Google Cloud, habilite a <strong>Google Drive API</strong>, crie um <strong>ID de cliente OAuth 2.0 (Web)</strong> com a origem abaixo em <strong>Origens JavaScript autorizadas</strong> e cole seu Client ID aqui:
                   </p>
                   <code className="block p-1.5 rounded bg-slate-950 text-amber-300 font-mono text-[10px] break-all border border-slate-800">
                     {typeof window !== 'undefined' ? window.location.origin : ''}
                   </code>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      value={customClientIdInput}
+                      onChange={(e) => setCustomClientIdInput(e.target.value)}
+                      placeholder="123456-abc.apps.googleusercontent.com"
+                      className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-[11px] font-mono text-white focus:border-purple-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        const cleanId = customClientIdInput.trim();
+                        setCustomOAuthClientId(cleanId || null);
+                        await api.updateDriveSettings({ client_id: cleanId || '' }).catch(() => {});
+                        if (cleanId) {
+                          setTokenModalOpen(false);
+                          setUnauthorizedDomainModalOpen(false);
+                          await handleConnectAndSync();
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-purple-600 hover:bg-purple-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      Salvar e Conectar
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

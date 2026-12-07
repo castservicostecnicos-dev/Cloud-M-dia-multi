@@ -69,7 +69,7 @@ import { MediaThumbnail } from '../components/MediaThumbnail';
 import { MediaPreviewModal } from '../components/MediaPreviewModal';
 import { PlayerDiagnosticView, DiagnosticPlayerData } from '../components/PlayerDiagnosticView';
 import { CloudflareR2ConfigModal } from '../components/CloudflareR2ConfigModal';
-import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken, hasActiveSession } from '../lib/googleDrive';
+import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken, hasActiveSession, setCustomOAuthClientId } from '../lib/googleDrive';
 import { registerBackHandler } from '../lib/backNavigation';
 import { saveIndexedDbMedia, deleteIndexedDbMedia } from '../lib/indexedDbMedia';
 
@@ -196,6 +196,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
   const [isConnectingDrive, setIsConnectingDrive] = useState(false);
   const [driveTokenModalOpen, setDriveTokenModalOpen] = useState(false);
   const [manualDriveTokenInput, setManualDriveTokenInput] = useState('');
+  const [customDriveClientIdInput, setCustomDriveClientIdInput] = useState('');
   const [isSavingManualToken, setIsSavingManualToken] = useState(false);
   const [r2Configured, setR2Configured] = useState<boolean>(false);
   const [r2BucketName, setR2BucketName] = useState<string>('');
@@ -212,6 +213,10 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
     // 1. Fetch server drive settings on mount
     api.getDriveSettings().then((res) => {
       if (res?.settings) {
+        if (res.settings.client_id) {
+          setCustomOAuthClientId(res.settings.client_id);
+          setCustomDriveClientIdInput(res.settings.client_id);
+        }
         if (res.settings.connected) {
           setDriveConnected(true);
           if (res.settings.account_email) {
@@ -8182,16 +8187,75 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
                 </div>
               </div>
 
-              {/* Opção 2: Credencial Permanente (Conta de Serviço JSON ou Refresh Token) */}
+              {/* Opção 2: Usar seu próprio Client ID do Google Cloud (resolve "não tenho acesso" / origin_mismatch) */}
+              <div className="p-3.5 rounded-xl bg-slate-800/70 border border-slate-700/80 space-y-2 text-xs">
+                <p className="font-semibold text-white">Usar seu próprio Client ID do Google Cloud (opcional)</p>
+                <p className="text-[11px] text-slate-400 leading-relaxed">
+                  Se aparecer erro de permissão ou <code className="text-amber-300">origin_mismatch</code>, crie um projeto seu no Google Cloud, habilite a <strong>Google Drive API</strong> e adicione a origem abaixo em <strong>Origens JavaScript autorizadas</strong>:
+                </p>
+                <div className="flex items-center gap-2">
+                  <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-[10px] font-mono text-amber-300 truncate">
+                    {typeof window !== 'undefined' ? window.location.origin : ''}
+                  </code>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (typeof window !== 'undefined') {
+                        navigator.clipboard.writeText(window.location.origin);
+                        showToast('info', 'Origem copiada!');
+                      }
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-slate-700 hover:bg-slate-600 text-white text-[11px] font-semibold shrink-0 cursor-pointer"
+                  >
+                    Copiar
+                  </button>
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2 pt-1">
+                  <input
+                    type="text"
+                    value={customDriveClientIdInput}
+                    onChange={(e) => setCustomDriveClientIdInput(e.target.value)}
+                    placeholder="Cole seu Client ID (ex: 123456-abc.apps.googleusercontent.com)"
+                    className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3 py-1.5 text-xs font-mono text-slate-100 placeholder-slate-500 focus:border-blue-500 focus:outline-hidden"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const cleanId = customDriveClientIdInput.trim();
+                      setCustomOAuthClientId(cleanId || null);
+                      await api.updateDriveSettings({ client_id: cleanId || '' }).catch(() => {});
+                      if (cleanId) {
+                        showToast('success', 'Client ID salvo! Abrindo login do Google...');
+                        const tok = await handleConnectDrive();
+                        if (tok || getCachedToken()) setDriveTokenModalOpen(false);
+                      } else {
+                        showToast('info', 'Client ID customizado removido.');
+                      }
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-bold shrink-0 cursor-pointer"
+                  >
+                    Salvar e Conectar
+                  </button>
+                </div>
+              </div>
+
+              {/* Opção 3: Credencial Permanente (Token do OAuth Playground / Conta de Serviço) */}
               <div className="space-y-1.5 pt-1">
                 <div className="flex items-center justify-between">
                   <label className="block text-xs font-semibold text-slate-300">
-                    Conta de Serviço Google (Permanente) ou Token
+                    Token do OAuth Playground ou Refresh Token
                   </label>
-                  <span className="text-[10px] text-emerald-400 font-mono font-semibold">Sem expiração (24/7)</span>
+                  <a
+                    href="https://developers.google.com/oauthplayground"
+                    target="_blank"
+                    rel="noreferrer"
+                    className="text-[11px] text-blue-400 hover:underline font-semibold"
+                  >
+                    Abrir OAuth Playground
+                  </a>
                 </div>
                 <p className="text-[11px] text-slate-400 leading-tight">
-                  Cole o conteúdo do arquivo <strong>JSON de Conta de Serviço</strong> do Google Cloud (contém <code>client_email</code> e <code>private_key</code>) para conexão 100% definitiva e direta do servidor com o Google Drive, sem depender de janelas ou tokens que expiram:
+                  Alternativa imediata sem configurar projeto: autorize <strong>Drive API v3</strong> no OAuth Playground e cole aqui o <strong>Access Token</strong> (<code>ya29...</code>) ou <strong>Refresh Token</strong> (<code>1//...</code>):
                 </p>
                 <textarea
                   rows={3}
