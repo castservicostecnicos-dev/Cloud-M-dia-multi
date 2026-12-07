@@ -805,6 +805,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ companyId }),
     }),
+  syncAppMediaToDrive: (companyId?: string, clientDriveToken?: string) =>
+    request<{
+      status: string;
+      syncedCount: number;
+      skippedCount: number;
+      pendingBrowserCount: number;
+      pendingBrowserMedia: Array<{
+        id: string;
+        company_id: string;
+        name: string;
+        type: string;
+        file_url: string;
+        local_url?: string;
+        unique_code?: string;
+        mime_type?: string;
+        photosFolderId?: string;
+        clientName?: string;
+      }>;
+      syncedItems: any[];
+      errors: string[];
+      message: string;
+      error?: string;
+    }>('/drive/sync-app-media', {
+      method: 'POST',
+      body: JSON.stringify({ companyId, clientDriveToken }),
+    }),
   uploadCompanyMediaToDriveServer: (data: {
     fileData?: string;
     uploadedFilename?: string;

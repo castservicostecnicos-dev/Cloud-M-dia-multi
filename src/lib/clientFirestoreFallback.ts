@@ -2325,6 +2325,37 @@ export async function handleClientFallbackRequest(
     };
   }
 
+  if (pathOnly === '/drive/sync-app-media' && method === 'POST') {
+    const targetCompId = body?.companyId || activeCompanyId;
+    const compMedias = (dbData.media || []).filter(
+      (m: any) => (!targetCompId || m.company_id === targetCompId) && (m.type === 'image' || m.type === 'video')
+    );
+    const pendingBrowserMedia = compMedias
+      .filter((m: any) => !m.drive_file_id || String(m.drive_file_id).startsWith('local-'))
+      .map((m: any) => ({
+        id: m.id,
+        company_id: m.company_id,
+        name: m.name,
+        type: m.type,
+        file_url: m.file_url,
+        local_url: m.local_url,
+        unique_code: m.unique_code,
+        mime_type: m.mime_type,
+      }));
+    return {
+      status: 'ok',
+      syncedCount: 0,
+      skippedCount: compMedias.length - pendingBrowserMedia.length,
+      pendingBrowserCount: pendingBrowserMedia.length,
+      pendingBrowserMedia,
+      syncedItems: [],
+      errors: [],
+      message: pendingBrowserMedia.length > 0
+        ? `${pendingBrowserMedia.length} arquivo(s) pendente(s) no cache local para envio ao Drive.`
+        : 'Todas as mídias já estão sincronizadas.',
+    };
+  }
+
   if (pathOnly === '/drive/test-connection' && method === 'POST') {
     const isConnected = Boolean(dbData.drive_settings?.connected && dbData.drive_settings?.account_email);
     return {
@@ -2476,7 +2507,7 @@ export async function handleClientFallbackRequest(
         const companyObj = (dbData.companies || []).find((c: any) => c.id === (companyId || activeCompanyId));
         const clientName = companyObj?.trade_name || companyObj?.legal_name || 'Cliente';
         const folderStructure = await ensureClientFolders(validClientToken, clientName);
-        const targetFolder = isVideo ? folderStructure.categoryFolders.documents : folderStructure.categoryFolders.photos;
+        const targetFolder = folderStructure.categoryFolders.photos;
 
         let blob: Blob | null = null;
         if (resolvedDataUrl.startsWith('data:')) {

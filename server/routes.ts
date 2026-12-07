@@ -2541,49 +2541,12 @@ apiRouter.post('/upload/chunk', requireAuth, async (req: AuthenticatedRequest, r
         }
       }
 
-      // Disk + optional small-asset fallback after checking Google Drive / R2
+      // Disk + optional small-asset fallback after checking R2; Google Drive upload runs in /company/media/upload-to-drive inside the company's folder
 
       let finalUrl = `/uploads/${uniqueName}`;
       let r2Url: string | undefined = undefined;
       let driveFileId: string | undefined = undefined;
       let driveViewUrl: string | undefined = undefined;
-
-      // Google Drive como Bucket de Fotos para imagens
-      if (!isVideo) {
-        try {
-          const driveToken = await getValidDriveServerToken(req.headers['x-drive-access-token'] as string | undefined);
-          if (driveToken) {
-            const driveSettings = db.getDriveSettings();
-            const rootFolder = await serverGetOrCreateFolder(
-              driveToken,
-              driveSettings.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA'
-            );
-            const photosFolder = await serverGetOrCreateFolder(
-              driveToken,
-              driveSettings.photos_bucket_folder_name || '📸 Fotos com Código Único',
-              rootFolder.id
-            );
-            const uniqueCode = `FOTO-${Date.now().toString(36).toUpperCase()}`;
-            const sanitizedFileName = `${uniqueCode}_${(filename || 'foto').replace(/\s+/g, '_')}`;
-            const driveUpload = await serverUploadFileToDrive(
-              driveToken,
-              fullBuffer,
-              sanitizedFileName,
-              mimeType || 'image/jpeg',
-              photosFolder.id,
-              uniqueCode,
-              `Foto no Bucket Google Drive (${uniqueCode})`
-            );
-            driveFileId = driveUpload.id;
-            driveViewUrl = driveUpload.webViewLink;
-            finalUrl = `/api/drive/stream/${driveUpload.id}`;
-            console.log('[Google Drive Photo Bucket] Foto enviada com sucesso no chunked upload:', driveFileId);
-          }
-        } catch (driveErr: any) {
-          serverDriveFolderCache.clear();
-          console.warn('[Google Drive Photo Bucket] Falha ao enviar para o Drive:', driveErr.message);
-        }
-      }
 
       const r2Config = getEffectiveR2Config();
       if (r2Config.enabled && isR2Configured(r2Config)) {
@@ -6478,6 +6441,299 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
   }
 });
 
+// Export / Push existing App media (from disk, Firestore chunks, or R2/URLs) into each company's Google Drive "📸 Fotos com Código Único" folder with a unique code
+apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'admin'), async (req: AuthenticatedRequest, res) => {
+  try {
+    const clientToken = (req.headers['x-drive-access-token'] as string | undefined) || req.body?.clientDriveToken;
+    const token = await getValidDriveServerToken(clientToken);
+    const driveSettings = db.getDriveSettings();
+    const data = db.getData();
+    const userRole = req.user?.role;
+    const userCompanyId = req.user?.company_id;
+
+    if (!token) {
+      return res.status(401).json({
+        status: 'error',
+        error: 'Google Drive não conectado. Conecte sua conta Google antes de enviar os arquivos.',
+      });
+    }
+
+    if (clientToken && isRealOAuthToken(clientToken) && clientToken !== driveSettings.access_token) {
+      db.updateDriveSettings({
+        connected: true,
+        access_token: clientToken,
+        token_expiry: Date.now() + 3500 * 1000,
+      });
+    }
+
+    const requestedCompanyId = req.body?.companyId || (req.query.company_id as string | undefined);
+    const targetCompanies =
+      userRole === 'admin'
+        ? requestedCompanyId
+          ? data.companies.filter((c) => c.id === requestedCompanyId)
+          : data.companies
+        : data.companies.filter((c) => c.id === userCompanyId);
+
+    if (targetCompanies.length === 0) {
+      return res.status(404).json({ error: 'Nenhuma empresa encontrada para sincronizar.' });
+    }
+
+    let syncedCount = 0;
+    let skippedCount = 0;
+    const syncedItems: any[] = [];
+    const pendingBrowserMedia: Array<{
+      id: string;
+      company_id: string;
+      name: string;
+      type: string;
+      file_url: string;
+      local_url?: string;
+      unique_code?: string;
+      mime_type?: string;
+      photosFolderId?: string;
+      clientName?: string;
+    }> = [];
+    const errors: string[] = [];
+
+    for (const comp of targetCompanies) {
+      const clientName = comp.trade_name || comp.legal_name || 'Cliente';
+      const structure = await serverEnsureClientFolders(
+        token,
+        clientName,
+        driveSettings.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA'
+      );
+
+      if (structure.root?.id && (!driveSettings.root_folder_id || !driveSettings.root_folder_url)) {
+        db.updateDriveSettings({
+          root_folder_id: structure.root.id,
+          root_folder_url: structure.root.webViewLink || `https://drive.google.com/drive/folders/${structure.root.id}`,
+        });
+      }
+
+      if (structure.clientFolder?.id && (!comp.drive_folder_id || !comp.drive_folder_url)) {
+        comp.drive_folder_id = structure.clientFolder.id;
+        comp.drive_folder_url = structure.clientFolder.webViewLink || `https://drive.google.com/drive/folders/${structure.clientFolder.id}`;
+        comp.updated_at = new Date().toISOString();
+      }
+
+      const cliCode = clientName.substring(0, 3).toUpperCase().replace(/[^A-Z]/g, 'X') || 'CLI';
+      const compMedias = (data.media || []).filter(
+        (m) => m.company_id === comp.id && (m.type === 'image' || m.type === 'video')
+      );
+
+      for (const m of compMedias) {
+        const hasRealDriveId = Boolean(
+          m.drive_file_id &&
+          !String(m.drive_file_id).startsWith('local-') &&
+          !String(m.drive_file_id).startsWith('file-')
+        );
+
+        if (hasRealDriveId) {
+          // Ensure drive_documents catalog & unique_code exist even if previously uploaded without catalog entry
+          const existingDoc = (data.drive_documents || []).find((d) => d.drive_file_id === m.drive_file_id);
+          if (!existingDoc) {
+            const isVideo = m.type === 'video';
+            const prefix = isVideo ? 'VID' : 'FOTO';
+            const code = m.unique_code || `${prefix}-${cliCode}-${Math.random().toString(36).substring(2, 6).toUpperCase()}`;
+            if (!m.unique_code) {
+              m.unique_code = code;
+            }
+            db.createDriveDocument({
+              unique_code: code,
+              company_id: comp.id,
+              sub_client_id: comp.id,
+              category: 'photo',
+              title: m.name || 'Mídia',
+              description: `Mídia vinculada ao cliente ${clientName} (${code})`,
+              file_name: `${code}_${(m.name || 'midia').replace(/\s+/g, '_')}`,
+              file_size: m.file_size,
+              mime_type: m.mime_type || (isVideo ? 'video/mp4' : 'image/jpeg'),
+              drive_file_id: m.drive_file_id!,
+              drive_folder_id: m.drive_folder_id || structure.photosFolder.id,
+              drive_view_url: m.drive_view_url || `https://drive.google.com/file/d/${m.drive_file_id}/view`,
+              drive_download_url: m.drive_download_url,
+              local_url: m.local_url,
+              status: 'completed',
+            });
+          }
+          skippedCount++;
+          continue;
+        }
+
+        // Resolve file buffer from disk, Firestore binary chunk, or public URL
+        let fileBuffer: Buffer | null = null;
+        let detectedFileName = '';
+        let detectedMime = m.mime_type || (m.type === 'video' ? 'video/mp4' : 'image/jpeg');
+
+        const candidateNames: string[] = [];
+        if (m.local_url && m.local_url.includes('/uploads/')) {
+          candidateNames.push(path.basename(m.local_url.split('?')[0]));
+        }
+        if (m.file_url && m.file_url.includes('/uploads/')) {
+          candidateNames.push(path.basename(m.file_url.split('?')[0]));
+        }
+
+        for (const fname of candidateNames) {
+          if (!fname) continue;
+          const diskPath = path.join(uploadsDir, fname);
+          if (fs.existsSync(diskPath)) {
+            fileBuffer = fs.readFileSync(diskPath);
+            detectedFileName = fname;
+            break;
+          }
+          try {
+            const fsBin = await loadMediaBinaryFromFirestore(fname);
+            if (fsBin && fsBin.length > 0) {
+              fileBuffer = fsBin;
+              detectedFileName = fname;
+              break;
+            }
+          } catch {}
+        }
+
+        if (!fileBuffer) {
+          const externalUrl = m.r2_url || (m.file_url?.startsWith('http') ? m.file_url : '');
+          if (
+            externalUrl &&
+            !externalUrl.includes('drive.google.com') &&
+            !externalUrl.includes('googleusercontent.com') &&
+            !externalUrl.includes('/api/drive/stream/')
+          ) {
+            try {
+              const extRes = await fetch(externalUrl);
+              if (extRes.ok) {
+                const ab = await extRes.arrayBuffer();
+                fileBuffer = Buffer.from(ab);
+                detectedMime = extRes.headers.get('content-type') || detectedMime;
+                detectedFileName = path.basename(externalUrl.split('?')[0]) || `${m.name || 'midia'}`;
+              }
+            } catch {}
+          }
+        }
+
+        if (!fileBuffer || fileBuffer.length === 0) {
+          pendingBrowserMedia.push({
+            id: m.id,
+            company_id: comp.id,
+            name: m.name,
+            type: m.type,
+            file_url: m.file_url,
+            local_url: m.local_url,
+            unique_code: m.unique_code,
+            mime_type: m.mime_type,
+            photosFolderId: structure.photosFolder.id,
+            clientName,
+          });
+          continue;
+        }
+
+        try {
+          const isVideo = m.type === 'video' || detectedMime.startsWith('video/');
+          const prefix = isVideo ? 'VID' : 'FOTO';
+          const randHash = Math.random().toString(36).substring(2, 6).toUpperCase();
+          const uniqueCode = m.unique_code || `${prefix}-${cliCode}-${randHash}`;
+          const extFromName = detectedFileName.includes('.') ? detectedFileName.split('.').pop() : (isVideo ? 'mp4' : 'jpg');
+          const cleanBase = (m.name || 'arquivo').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 45) || 'arquivo';
+          const driveFileName = `${uniqueCode}_${cleanBase}.${extFromName}`;
+
+          const uploadRes = await serverUploadFileToDrive(
+            token,
+            fileBuffer,
+            driveFileName,
+            detectedMime,
+            structure.photosFolder.id,
+            uniqueCode,
+            `Mídia do aplicativo vinculada a ${clientName} (${uniqueCode})`
+          );
+
+          const streamUrl = `/api/drive/stream/${uploadRes.id}`;
+          m.unique_code = uniqueCode;
+          m.drive_file_id = uploadRes.id;
+          m.drive_folder_id = structure.photosFolder.id;
+          m.drive_view_url = uploadRes.webViewLink || `https://drive.google.com/file/d/${uploadRes.id}/view`;
+          m.drive_download_url = uploadRes.webContentLink || `https://drive.google.com/uc?id=${uploadRes.id}&export=download`;
+          m.source = 'drive';
+          m.file_size = m.file_size || fileBuffer.length;
+          m.mime_type = detectedMime;
+          if (!m.r2_url && (!m.file_url || !m.file_url.startsWith('http'))) {
+            m.file_url = streamUrl;
+          }
+          m.updated_at = new Date().toISOString();
+
+          // Propagate updated URL to playlist items
+          for (const pl of data.playlists || []) {
+            if (pl.company_id === comp.id && Array.isArray(pl.items)) {
+              for (const it of pl.items) {
+                if (it.media_id === m.id && (!it.file_url || !it.file_url.startsWith('http'))) {
+                  it.file_url = m.file_url;
+                }
+              }
+            }
+          }
+
+          const alreadyDoc = (data.drive_documents || []).some((d) => d.drive_file_id === uploadRes.id);
+          if (!alreadyDoc) {
+            db.createDriveDocument({
+              unique_code: uniqueCode,
+              company_id: comp.id,
+              sub_client_id: comp.id,
+              category: 'photo',
+              title: m.name || driveFileName,
+              description: `Salvo automaticamente na pasta Fotos (${uniqueCode})`,
+              file_name: driveFileName,
+              file_size: fileBuffer.length,
+              mime_type: detectedMime,
+              drive_file_id: uploadRes.id,
+              drive_folder_id: structure.photosFolder.id,
+              drive_view_url: m.drive_view_url,
+              drive_download_url: m.drive_download_url,
+              local_url: m.local_url,
+              status: 'completed',
+            });
+          }
+
+          syncedCount++;
+          syncedItems.push({
+            id: m.id,
+            name: m.name,
+            unique_code: uniqueCode,
+            drive_file_id: uploadRes.id,
+            drive_view_url: m.drive_view_url,
+          });
+        } catch (upErr: any) {
+          errors.push(`${m.name}: ${upErr.message || 'Erro ao enviar para Google Drive'}`);
+        }
+      }
+    }
+
+    if (syncedCount > 0) {
+      db.persist();
+    }
+
+    return res.json({
+      status: 'ok',
+      syncedCount,
+      skippedCount,
+      pendingBrowserCount: pendingBrowserMedia.length,
+      pendingBrowserMedia,
+      syncedItems,
+      errors,
+      message:
+        syncedCount > 0
+          ? `${syncedCount} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" no Google Drive!`
+          : pendingBrowserMedia.length > 0
+          ? `${pendingBrowserMedia.length} arquivo(s) encontrado(s) apenas no cache local do navegador para envio.`
+          : 'Todos os arquivos disponíveis no servidor já estão salvos na pasta Fotos do Google Drive.',
+    });
+  } catch (err: any) {
+    console.error('[Drive Sync App Media] Error:', err);
+    return res.status(500).json({
+      status: 'error',
+      error: err.message || 'Erro ao enviar arquivos do aplicativo para o Google Drive.',
+    });
+  }
+});
+
 // Server-side upload endpoint for Company media to the pre-registered Google Drive account
 apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('company', 'admin'), async (req: AuthenticatedRequest, res) => {
   try {
@@ -6613,7 +6869,11 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
 
     // If client provided a newer valid Drive token, persist it so future uploads work automatically
     if (effectiveClientToken && effectiveClientToken !== driveSettings.access_token) {
-      db.updateDriveSettings({ connected: true, access_token: effectiveClientToken });
+      db.updateDriveSettings({
+        connected: true,
+        access_token: effectiveClientToken,
+        token_expiry: Date.now() + 3500 * 1000,
+      });
     }
 
     const clientName = company.trade_name || company.legal_name || 'Cliente';
@@ -6627,39 +6887,14 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
     let driveUploadInfo: any = null;
     let targetFolderId: string | undefined = undefined;
 
-    if (alreadyProcessedByChunk && preUploadedMeta?.driveFileId) {
-      // Reuse Google Drive upload already completed during /upload/chunk
-      mediaSavedToDrive = true;
-      driveUploadInfo = {
-        id: preUploadedMeta.driveFileId,
-        webViewLink: preUploadedMeta.driveViewUrl || `https://drive.google.com/file/d/${preUploadedMeta.driveFileId}/view`,
-      };
-      const alreadyDoc = (data.drive_documents || []).some((d) => d.drive_file_id === preUploadedMeta.driveFileId);
-      if (!alreadyDoc) {
-        db.createDriveDocument({
-          unique_code: uniqueCode,
-          company_id: companyId,
-          sub_client_id: companyId,
-          category: isPhoto ? 'photo' : 'document',
-          title: (name || filename || 'Nova Mídia').trim(),
-          description: `Mídia para exibição em TVs (${uniqueCode})`,
-          file_name: filename || uniqueLocalName,
-          file_size: buffer.length,
-          mime_type: mimeType || (isPhoto ? 'image/jpeg' : 'video/mp4'),
-          drive_file_id: preUploadedMeta.driveFileId,
-          drive_view_url: driveUploadInfo.webViewLink,
-          local_url: localUrl,
-          status: 'completed',
-        });
-      }
-    } else if (token && (!alreadyProcessedByChunk || isVideo)) {
+    if (token) {
       try {
         const structure = await serverEnsureClientFolders(
           token,
           clientName,
           driveSettings.root_folder_name || 'MÍDIA INDOOR - ARQUIVOS DO SISTEMA'
         );
-        const targetFolder = isPhoto ? structure.photosFolder : structure.documentsFolder;
+        const targetFolder = structure.photosFolder;
         targetFolderId = targetFolder.id;
         const sanitizedFileName = `${uniqueCode}_${(filename || 'arquivo').replace(/\s+/g, '_')}`;
 
@@ -6678,10 +6913,10 @@ apiRouter.post('/company/media/upload-to-drive', requireAuth, requireRole('compa
           unique_code: uniqueCode,
           company_id: companyId,
           sub_client_id: companyId,
-          category: isPhoto ? 'photo' : 'document',
+          category: 'photo',
           title: (name || filename || 'Nova Mídia').trim(),
           description: `Mídia para exibição em TVs (${uniqueCode})`,
-          file_name: filename || sanitizedFileName,
+          file_name: sanitizedFileName,
           file_size: buffer.length,
           mime_type: mimeType || (isPhoto ? 'image/jpeg' : 'video/mp4'),
           drive_file_id: driveUploadInfo.id,

@@ -39,6 +39,7 @@ import {
   setManualDriveToken,
   setCustomOAuthClientId,
 } from '../lib/googleDrive';
+import { getIndexedDbMedia } from '../lib/indexedDbMedia';
 
 interface GoogleDriveFileManagerProps {
   companies: Company[];
@@ -480,20 +481,71 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       setDriveSettings((prev) => ({ ...prev, ...settingsUpdate }));
       await api.updateDriveSettings(settingsUpdate);
 
+      // Push any existing app media (disk, Firestore, R2, or browser IndexedDB) to Google Drive "📸 Fotos com Código Único"
+      let totalPushed = 0;
+      const syncAppRes = await api
+        .syncAppMediaToDrive(isDevAdmin ? undefined : currentCompanyId, token || undefined)
+        .catch(() => null);
+      if (syncAppRes) {
+        totalPushed += syncAppRes.syncedCount || 0;
+        if (Array.isArray(syncAppRes.pendingBrowserMedia) && syncAppRes.pendingBrowserMedia.length > 0) {
+          for (const pendingItem of syncAppRes.pendingBrowserMedia) {
+            try {
+              const cachedDataUrl = await getIndexedDbMedia(pendingItem);
+              if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
+                const upRes = await api.uploadDriveDocumentServer({
+                  fileData: cachedDataUrl,
+                  fileName: `${(pendingItem.name || 'midia').replace(/[^a-zA-Z0-9_-]/g, '_')}.${pendingItem.type === 'video' ? 'mp4' : 'jpg'}`,
+                  mimeType: pendingItem.mime_type || (pendingItem.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+                  folderId: pendingItem.photosFolderId,
+                  companyId: pendingItem.company_id,
+                  title: pendingItem.name,
+                  category: 'photo',
+                  clientDriveToken: token || undefined,
+                });
+                if (upRes?.driveResult?.id) {
+                  await api.updateCompanyMedia(pendingItem.id, {
+                    file_url: `/api/drive/stream/${upRes.driveResult.id}`,
+                    drive_file_id: upRes.driveResult.id,
+                    drive_folder_id: pendingItem.photosFolderId,
+                    drive_view_url: upRes.driveResult.webViewLink || upRes.document?.drive_view_url,
+                    drive_download_url: upRes.driveResult.webContentLink || upRes.document?.drive_download_url,
+                    unique_code: upRes.document?.unique_code || pendingItem.unique_code,
+                    source: 'drive',
+                  }).catch(() => {});
+                  totalPushed++;
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+
       // Automatically scan for files uploaded directly to Drive on PC
       const importRes = await api
         .scanAndImportDriveMedia(isDevAdmin ? undefined : currentCompanyId)
         .catch(() => null);
 
-      if (importRes && importRes.totalImported > 0) {
+      const totalImported = importRes?.totalImported || 0;
+      if (totalPushed > 0 && totalImported > 0) {
         showToast(
           'success',
-          `Pastas organizadas e ${importRes.totalImported} nova(s) mídia(s) do Google Drive importada(s) com sucesso para o celular e TVs!`
+          `${totalPushed} arquivo(s) do app enviado(s) para "📸 Fotos com Código Único" e ${totalImported} mídia(s) importada(s) do Drive!`
+        );
+      } else if (totalPushed > 0) {
+        showToast(
+          'success',
+          `${totalPushed} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" do Google Drive com código único!`
+        );
+      } else if (totalImported > 0) {
+        showToast(
+          'success',
+          `Pastas organizadas e ${totalImported} nova(s) mídia(s) do Google Drive importada(s) com sucesso para o celular e TVs!`
         );
       } else {
         showToast(
           'success',
-          `Pastas organizadas no Google Drive (${driveSettings.account_email || 'Conta Google'}) com sucesso!`
+          `Pastas organizadas no Google Drive (${driveSettings.account_email || 'Conta Google'})! Todos os arquivos já estão sincronizados.`
         );
       }
       loadData();
@@ -505,17 +557,66 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
     }
   };
 
-  // Scan and Import Files uploaded directly to Google Drive folders on PC/Mac
+  // Bidirectional Sync: Push app files to Google Drive Fotos folder + Scan and Import files from Drive
   const handleScanAndImportMedia = async () => {
     try {
-      if (!getCachedToken() && !driveSettings.connected) {
-        const token = await handleConnectGoogleDrive();
+      let token = getCachedToken();
+      if (!token && !driveSettings.connected) {
+        token = await handleConnectGoogleDrive();
         if (!token) return;
       }
       setIsScanningDrive(true);
-      showToast('info', 'Buscando novos arquivos e fotos enviados na sua conta do Google Drive...');
+      showToast('info', 'Sincronizando arquivos do aplicativo com o Google Drive...');
+
+      let totalPushed = 0;
+      const syncAppRes = await api
+        .syncAppMediaToDrive(isDevAdmin ? undefined : currentCompanyId, token || undefined)
+        .catch(() => null);
+
+      if (syncAppRes) {
+        totalPushed += syncAppRes.syncedCount || 0;
+        if (Array.isArray(syncAppRes.pendingBrowserMedia) && syncAppRes.pendingBrowserMedia.length > 0) {
+          for (const pendingItem of syncAppRes.pendingBrowserMedia) {
+            try {
+              const cachedDataUrl = await getIndexedDbMedia(pendingItem);
+              if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
+                const upRes = await api.uploadDriveDocumentServer({
+                  fileData: cachedDataUrl,
+                  fileName: `${(pendingItem.name || 'midia').replace(/[^a-zA-Z0-9_-]/g, '_')}.${pendingItem.type === 'video' ? 'mp4' : 'jpg'}`,
+                  mimeType: pendingItem.mime_type || (pendingItem.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+                  folderId: pendingItem.photosFolderId,
+                  companyId: pendingItem.company_id,
+                  title: pendingItem.name,
+                  category: 'photo',
+                  clientDriveToken: token || undefined,
+                });
+                if (upRes?.driveResult?.id) {
+                  await api.updateCompanyMedia(pendingItem.id, {
+                    file_url: `/api/drive/stream/${upRes.driveResult.id}`,
+                    drive_file_id: upRes.driveResult.id,
+                    drive_folder_id: pendingItem.photosFolderId,
+                    drive_view_url: upRes.driveResult.webViewLink || upRes.document?.drive_view_url,
+                    drive_download_url: upRes.driveResult.webContentLink || upRes.document?.drive_download_url,
+                    unique_code: upRes.document?.unique_code || pendingItem.unique_code,
+                    source: 'drive',
+                  }).catch(() => {});
+                  totalPushed++;
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+
       const res = await api.scanAndImportDriveMedia(isDevAdmin ? undefined : currentCompanyId);
-      if (res?.status === 'ok') {
+      const totalImported = res?.totalImported || 0;
+      if (totalPushed > 0 && totalImported > 0) {
+        showToast('success', `${totalPushed} foto(s) enviada(s) para o Drive e ${totalImported} importada(s) do Drive!`);
+        await loadData();
+      } else if (totalPushed > 0) {
+        showToast('success', `${totalPushed} arquivo(s) do aplicativo enviado(s) para "📸 Fotos com Código Único" no Google Drive!`);
+        await loadData();
+      } else if (res?.status === 'ok') {
         showToast('success', res.message);
         await loadData();
       } else {
@@ -1785,7 +1886,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
                 <div className="p-2.5 rounded-xl bg-slate-900 border border-slate-800 space-y-2">
                   <span className="font-bold text-purple-400 block">Opção 3: Usar seu próprio Client ID do Google Cloud (sem erro de acesso/origin_mismatch)</span>
                   <p className="text-slate-400">
-                    Crie um projeto seu no Google Cloud, habilite a <strong>Google Drive API</strong>, crie um <strong>ID de cliente OAuth 2.0 (Web)</strong> com a origem abaixo em <strong>Origens JavaScript autorizadas</strong> e cole seu Client ID aqui:
+                    Crie um projeto seu no Google Cloud, habilite a <strong>Google Drive API</strong>, crie um <strong>ID de cliente OAuth 2.0 (Web)</strong> com a origem completa abaixo em <strong>Origens JavaScript autorizadas</strong> (use <code>https://</code>, nunca <code>http://</code> e sem barra no final) e cole seu Client ID aqui:
                   </p>
                   <code className="block p-1.5 rounded bg-slate-950 text-amber-300 font-mono text-[10px] break-all border border-slate-800">
                     {typeof window !== 'undefined' ? window.location.origin : ''}

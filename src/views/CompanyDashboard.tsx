@@ -71,7 +71,7 @@ import { PlayerDiagnosticView, DiagnosticPlayerData } from '../components/Player
 import { CloudflareR2ConfigModal } from '../components/CloudflareR2ConfigModal';
 import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken, hasActiveSession, setCustomOAuthClientId } from '../lib/googleDrive';
 import { registerBackHandler } from '../lib/backNavigation';
-import { saveIndexedDbMedia, deleteIndexedDbMedia } from '../lib/indexedDbMedia';
+import { saveIndexedDbMedia, deleteIndexedDbMedia, getIndexedDbMedia } from '../lib/indexedDbMedia';
 
 interface CompanyDashboardProps {
   showToast: (type: 'success' | 'error' | 'info', message: string) => void;
@@ -265,8 +265,16 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
         await api.updateDriveSettings({
           connected: true,
           access_token: res.accessToken,
+          token_expiry: Date.now() + 3500 * 1000,
           account_email: res.user.email || undefined,
           account_name: res.user.displayName || undefined,
+        }).catch(() => {});
+        const targetCompId = companyInfo?.id || (stats?.company as any)?.id || undefined;
+        api.syncAppMediaToDrive(targetCompId, res.accessToken).then((syncRes) => {
+          if (syncRes?.syncedCount > 0) {
+            showToast('success', `${syncRes.syncedCount} foto(s) do app salva(s) na pasta "📸 Fotos com Código Único" no Google Drive!`);
+            loadData();
+          }
         }).catch(() => {});
         showToast('success', `Google Drive conectado com sucesso: ${res.user.email || 'sua conta'}!`);
         return res.accessToken;
@@ -355,7 +363,15 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
         await api.updateDriveSettings({
           connected: true,
           access_token: res.accessToken,
+          token_expiry: Date.now() + 3500 * 1000,
           account_email: res.user.email || undefined,
+        }).catch(() => {});
+        const targetCompId = companyInfo?.id || (stats?.company as any)?.id || undefined;
+        api.syncAppMediaToDrive(targetCompId, res.accessToken).then((syncRes) => {
+          if (syncRes?.syncedCount > 0) {
+            showToast('success', `${syncRes.syncedCount} foto(s) do app salva(s) na pasta Fotos do Google Drive!`);
+            loadData();
+          }
         }).catch(() => {});
         showToast('success', `Google Drive conectado com sucesso: ${res.user.email || 'sua conta'}!`);
         setDriveTokenModalOpen(false);
@@ -1061,14 +1077,76 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
   const handleSyncDriveMedia = async () => {
     setIsSyncingDriveMedia(true);
     try {
+      let token = getCachedToken();
       if (!hasActiveSession() && !driveConnected) {
-        const token = await handleConnectDrive();
+        token = await handleConnectDrive();
         if (!token) return;
       }
-      showToast('info', 'Sincronizando biblioteca de mídias no Google Drive...');
-      const res = await api.scanAndImportDriveMedia().catch(() => null);
+      const targetCompanyId = companyInfo?.id || (stats?.company as any)?.id || undefined;
+      showToast('info', 'Enviando fotos do app para o Google Drive e sincronizando pastas...');
+
+      let pushedCount = 0;
+      let syncAuthError = '';
+      const pushRes = await api
+        .syncAppMediaToDrive(targetCompanyId, token || undefined)
+        .catch((e: any) => {
+          syncAuthError = e?.message || '';
+          return null;
+        });
+      if (pushRes) {
+        pushedCount += pushRes.syncedCount || 0;
+        if (Array.isArray(pushRes.pendingBrowserMedia) && pushRes.pendingBrowserMedia.length > 0) {
+          for (const pendingItem of pushRes.pendingBrowserMedia) {
+            try {
+              const cachedDataUrl = await getIndexedDbMedia(pendingItem);
+              if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
+                const upRes = await api.uploadDriveDocumentServer({
+                  fileData: cachedDataUrl,
+                  fileName: `${(pendingItem.name || 'midia').replace(/[^a-zA-Z0-9_-]/g, '_')}.${pendingItem.type === 'video' ? 'mp4' : 'jpg'}`,
+                  mimeType: pendingItem.mime_type || (pendingItem.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+                  folderId: pendingItem.photosFolderId,
+                  companyId: pendingItem.company_id,
+                  title: pendingItem.name,
+                  category: 'photo',
+                  clientDriveToken: token || undefined,
+                });
+                if (upRes?.driveResult?.id) {
+                  await api.updateCompanyMedia(pendingItem.id, {
+                    file_url: `/api/drive/stream/${upRes.driveResult.id}`,
+                    drive_file_id: upRes.driveResult.id,
+                    drive_folder_id: pendingItem.photosFolderId,
+                    drive_view_url: upRes.driveResult.webViewLink || upRes.document?.drive_view_url,
+                    drive_download_url: upRes.driveResult.webContentLink || upRes.document?.drive_download_url,
+                    unique_code: upRes.document?.unique_code || pendingItem.unique_code,
+                    source: 'drive',
+                  }).catch(() => {});
+                  pushedCount++;
+                }
+              }
+            } catch {}
+          }
+        }
+      }
+
+      const res = await api.scanAndImportDriveMedia(targetCompanyId).catch((e: any) => ({
+        status: 'error',
+        totalImported: 0,
+        importedItems: [],
+        message: '',
+        error: e?.message || syncAuthError,
+      }));
       await loadData();
-      showToast('success', res?.message || 'Biblioteca de mídias sincronizada com sucesso!');
+      const importedCount = res?.totalImported || 0;
+      if (pushedCount > 0 && importedCount > 0) {
+        showToast('success', `${pushedCount} foto(s) salva(s) em "📸 Fotos com Código Único" e ${importedCount} importada(s) do Drive!`);
+      } else if (pushedCount > 0) {
+        showToast('success', `${pushedCount} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" no Google Drive!`);
+      } else if (res?.status === 'error') {
+        showToast('error', res.error || syncAuthError || 'Reconecte sua conta Google Drive para sincronizar.');
+        setDriveTokenModalOpen(true);
+      } else {
+        showToast('success', res?.message || 'Biblioteca de mídias sincronizada com sucesso!');
+      }
     } catch (err: any) {
       showToast('error', err?.message || 'Falha ao sincronizar mídias.');
     } finally {
@@ -2343,11 +2421,17 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           `${createdMedias.length} mídia(s) salva(s)${plMsg}, mas ${failedFiles.length} falhou/falharam: ${failedFiles.map((f) => `${f.name} (${f.reason})`).join('; ')}`
         );
       } else {
+        const savedToDriveCount = createdMedias.filter((cm) => Boolean(cm.drive_file_id)).length;
+        const firstCode = createdMedias[0]?.unique_code ? ` (${createdMedias[0].unique_code})` : '';
         showToast(
           'success',
           createdMedias.length === 1
-            ? `Mídia "${createdMedias[0].name}" enviada e salva na nuvem com sucesso${plMsg}!${andRestart ? ' Telas reiniciadas.' : ''}`
-            : `${createdMedias.length} mídias enviadas e salvas na nuvem com sucesso${plMsg}!${andRestart ? ' Telas reiniciadas.' : ''}`
+            ? savedToDriveCount > 0
+              ? `Mídia "${createdMedias[0].name}" salva na pasta Fotos do Google Drive${firstCode}${plMsg}!${andRestart ? ' Telas reiniciadas.' : ''}`
+              : `Mídia "${createdMedias[0].name}" salva no servidor${plMsg}${!driveConnected ? ' (conecte o Google Drive para enviar à pasta Fotos)' : ''}!${andRestart ? ' Telas reiniciadas.' : ''}`
+            : savedToDriveCount > 0
+            ? `${createdMedias.length} mídias enviadas (${savedToDriveCount} salva(s) na pasta Fotos do Google Drive)${plMsg}!${andRestart ? ' Telas reiniciadas.' : ''}`
+            : `${createdMedias.length} mídias salvas no servidor${plMsg}!${andRestart ? ' Telas reiniciadas.' : ''}`
         );
       }
 
@@ -8191,7 +8275,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
               <div className="p-3.5 rounded-xl bg-slate-800/70 border border-slate-700/80 space-y-2 text-xs">
                 <p className="font-semibold text-white">Usar seu próprio Client ID do Google Cloud (opcional)</p>
                 <p className="text-[11px] text-slate-400 leading-relaxed">
-                  Se aparecer erro de permissão ou <code className="text-amber-300">origin_mismatch</code>, crie um projeto seu no Google Cloud, habilite a <strong>Google Drive API</strong> e adicione a origem abaixo em <strong>Origens JavaScript autorizadas</strong>:
+                  Se aparecer erro de permissão ou <code className="text-amber-300">origin_mismatch</code>, crie um projeto seu no Google Cloud, habilite a <strong>Google Drive API</strong> e adicione a origem completa abaixo em <strong>Origens JavaScript autorizadas</strong> (use <code className="text-white">https://</code>, nunca <code className="text-white">http://</code> e sem barra <code className="text-white">/</code> no final):
                 </p>
                 <div className="flex items-center gap-2">
                   <code className="flex-1 px-2.5 py-1.5 rounded-lg bg-slate-950 border border-slate-700 text-[10px] font-mono text-amber-300 truncate">
