@@ -126,7 +126,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   let data: any = null;
   let parseFailed = false;
 
-  const isUploadEndpoint = endpoint.includes('/upload');
+  const isUploadEndpoint = endpoint.includes('/upload') || endpoint.includes('/drive/sync') || endpoint.includes('/drive/scan');
   const isSlowEndpoint =
     isUploadEndpoint ||
     endpoint.includes('/r2/') ||
@@ -172,8 +172,13 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
 
   if (response && !response.ok) {
     if (response.status === 401) {
-      localStorage.removeItem(TOKEN_KEY);
-      throw new Error(data?.error || 'Sua sessão expirou. Por favor, faça login novamente para continuar.');
+      if (!data?.driveAuthRequired && !endpoint.includes('/drive/')) {
+        localStorage.removeItem(TOKEN_KEY);
+      }
+      const errObj: any = new Error(data?.error || 'Sua sessão expirou. Por favor, faça login novamente para continuar.');
+      errObj.status = 401;
+      errObj.driveAuthRequired = Boolean(data?.driveAuthRequired);
+      throw errObj;
     }
     // Static hosts (e.g. Cloudflare Pages, Firebase Hosting, Nginx) return 404, 405 (Method Not Allowed on POST/PUT/DELETE) or 501 for /api/*
     if ((response.status === 404 || response.status === 405 || response.status === 501) && !isUploadEndpoint) {
@@ -805,11 +810,13 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ companyId }),
     }),
-  syncAppMediaToDrive: (companyId?: string, clientDriveToken?: string) =>
+  syncAppMediaToDrive: (companyId?: string, clientDriveToken?: string, batchSize = 4) =>
     request<{
       status: string;
       syncedCount: number;
       skippedCount: number;
+      remainingCount?: number;
+      hasMore?: boolean;
       pendingBrowserCount: number;
       pendingBrowserMedia: Array<{
         id: string;
@@ -827,9 +834,10 @@ export const api = {
       errors: string[];
       message: string;
       error?: string;
+      driveAuthRequired?: boolean;
     }>('/drive/sync-app-media', {
       method: 'POST',
-      body: JSON.stringify({ companyId, clientDriveToken }),
+      body: JSON.stringify({ companyId, clientDriveToken, batchSize }),
     }),
   uploadCompanyMediaToDriveServer: (data: {
     fileData?: string;

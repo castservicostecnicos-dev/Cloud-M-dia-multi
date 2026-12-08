@@ -270,12 +270,23 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           account_name: res.user.displayName || undefined,
         }).catch(() => {});
         const targetCompId = companyInfo?.id || (stats?.company as any)?.id || undefined;
-        api.syncAppMediaToDrive(targetCompId, res.accessToken).then((syncRes) => {
-          if (syncRes?.syncedCount > 0) {
-            showToast('success', `${syncRes.syncedCount} foto(s) do app salva(s) na pasta "📸 Fotos com Código Único" no Google Drive!`);
-            loadData();
-          }
-        }).catch(() => {});
+        (async () => {
+          try {
+            let totalSynced = 0;
+            let hasMore = true;
+            let round = 0;
+            while (hasMore && round < 25) {
+              round++;
+              const syncRes = await api.syncAppMediaToDrive(targetCompId, res.accessToken, 4);
+              totalSynced += syncRes?.syncedCount || 0;
+              hasMore = Boolean(syncRes?.hasMore);
+            }
+            if (totalSynced > 0) {
+              showToast('success', `${totalSynced} foto(s) do app salva(s) na pasta "📸 Fotos com Código Único" no Google Drive!`);
+              loadData();
+            }
+          } catch {}
+        })();
         showToast('success', `Google Drive conectado com sucesso: ${res.user.email || 'sua conta'}!`);
         return res.accessToken;
       }
@@ -367,12 +378,23 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           account_email: res.user.email || undefined,
         }).catch(() => {});
         const targetCompId = companyInfo?.id || (stats?.company as any)?.id || undefined;
-        api.syncAppMediaToDrive(targetCompId, res.accessToken).then((syncRes) => {
-          if (syncRes?.syncedCount > 0) {
-            showToast('success', `${syncRes.syncedCount} foto(s) do app salva(s) na pasta Fotos do Google Drive!`);
-            loadData();
-          }
-        }).catch(() => {});
+        (async () => {
+          try {
+            let totalSynced = 0;
+            let hasMore = true;
+            let round = 0;
+            while (hasMore && round < 25) {
+              round++;
+              const syncRes = await api.syncAppMediaToDrive(targetCompId, res.accessToken, 4);
+              totalSynced += syncRes?.syncedCount || 0;
+              hasMore = Boolean(syncRes?.hasMore);
+            }
+            if (totalSynced > 0) {
+              showToast('success', `${totalSynced} foto(s) do app salva(s) na pasta Fotos do Google Drive!`);
+              loadData();
+            }
+          } catch {}
+        })();
         showToast('success', `Google Drive conectado com sucesso: ${res.user.email || 'sua conta'}!`);
         setDriveTokenModalOpen(false);
         setManualDriveTokenInput('');
@@ -1078,25 +1100,39 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
     setIsSyncingDriveMedia(true);
     try {
       let token = getCachedToken();
-      if (!hasActiveSession() && !driveConnected) {
-        token = await handleConnectDrive();
-        if (!token) return;
+      if (!token) {
+        const testConn = await api.testDriveConnection().catch(() => null);
+        if (!testConn?.connected) {
+          token = await handleConnectDrive();
+          if (!token) {
+            setDriveTokenModalOpen(true);
+            showToast('error', 'Sessão do Google Drive expirada. Conecte sua conta Google para enviar e carregar os arquivos.');
+            return;
+          }
+        }
       }
+
       const targetCompanyId = companyInfo?.id || (stats?.company as any)?.id || undefined;
       showToast('info', 'Enviando fotos do app para o Google Drive e sincronizando pastas...');
 
       let pushedCount = 0;
-      let syncAuthError = '';
-      const pushRes = await api
-        .syncAppMediaToDrive(targetCompanyId, token || undefined)
-        .catch((e: any) => {
-          syncAuthError = e?.message || '';
-          return null;
-        });
-      if (pushRes) {
+      const syncErrors: string[] = [];
+      const rescuedIds = new Set<string>();
+      let round = 0;
+      let hasMore = true;
+
+      while (hasMore && round < 25) {
+        round++;
+        const pushRes = await api.syncAppMediaToDrive(targetCompanyId, token || undefined, 4);
         pushedCount += pushRes.syncedCount || 0;
+        if (Array.isArray(pushRes.errors) && pushRes.errors.length > 0) {
+          syncErrors.push(...pushRes.errors);
+        }
+
         if (Array.isArray(pushRes.pendingBrowserMedia) && pushRes.pendingBrowserMedia.length > 0) {
           for (const pendingItem of pushRes.pendingBrowserMedia) {
+            if (rescuedIds.has(pendingItem.id)) continue;
+            rescuedIds.add(pendingItem.id);
             try {
               const cachedDataUrl = await getIndexedDbMedia(pendingItem);
               if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
@@ -1126,28 +1162,35 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
             } catch {}
           }
         }
+
+        hasMore = Boolean(pushRes.hasMore);
+        if (hasMore) {
+          showToast(
+            'info',
+            `Salvando fotos na pasta Fotos do Google Drive... (${pushedCount} enviada(s), restam ${pushRes.remainingCount || 'algumas'})`
+          );
+        }
       }
 
-      const res = await api.scanAndImportDriveMedia(targetCompanyId).catch((e: any) => ({
-        status: 'error',
-        totalImported: 0,
-        importedItems: [],
-        message: '',
-        error: e?.message || syncAuthError,
-      }));
+      const res = await api.scanAndImportDriveMedia(targetCompanyId);
       await loadData();
       const importedCount = res?.totalImported || 0;
-      if (pushedCount > 0 && importedCount > 0) {
+      if (syncErrors.length > 0 && pushedCount === 0) {
+        showToast('error', `Erro ao enviar para o Google Drive: ${syncErrors[0]}`);
+      } else if (pushedCount > 0 && importedCount > 0) {
         showToast('success', `${pushedCount} foto(s) salva(s) em "📸 Fotos com Código Único" e ${importedCount} importada(s) do Drive!`);
       } else if (pushedCount > 0) {
         showToast('success', `${pushedCount} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" no Google Drive!`);
       } else if (res?.status === 'error') {
-        showToast('error', res.error || syncAuthError || 'Reconecte sua conta Google Drive para sincronizar.');
+        showToast('error', res.error || 'Reconecte sua conta Google Drive para sincronizar.');
         setDriveTokenModalOpen(true);
       } else {
         showToast('success', res?.message || 'Biblioteca de mídias sincronizada com sucesso!');
       }
     } catch (err: any) {
+      if (err?.driveAuthRequired || err?.status === 401 || String(err?.message || '').includes('expirada')) {
+        setDriveTokenModalOpen(true);
+      }
       showToast('error', err?.message || 'Falha ao sincronizar mídias.');
     } finally {
       setIsSyncingDriveMedia(false);

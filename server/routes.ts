@@ -5074,18 +5074,19 @@ const DRIVE_API_BASE = 'https://www.googleapis.com/drive/v3/files';
 const DRIVE_UPLOAD_BASE = 'https://www.googleapis.com/upload/drive/v3/files';
 
 async function serverFindDriveFolder(token: string, folderName: string, parentId?: string): Promise<{ id: string; name: string; webViewLink?: string } | null> {
-  try {
-    let query = `mimeType='application/vnd.google-apps.folder' and name='${folderName.replace(/'/g, "\\'")}' and trashed=false`;
-    if (parentId) query += ` and '${parentId}' in parents`;
-    const url = `${DRIVE_API_BASE}?q=${encodeURIComponent(query)}&fields=files(id,name,webViewLink)&pageSize=1`;
-    const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    if (!res.ok) return null;
-    const data = await res.json() as any;
-    if (data.files && data.files.length > 0) return data.files[0];
-    return null;
-  } catch {
-    return null;
+  let query = `mimeType='application/vnd.google-apps.folder' and name='${folderName.replace(/'/g, "\\'")}' and trashed=false`;
+  if (parentId) query += ` and '${parentId}' in parents`;
+  const url = `${DRIVE_API_BASE}?q=${encodeURIComponent(query)}&fields=files(id,name,webViewLink)&pageSize=1`;
+  const res = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
+  if (res.status === 401) {
+    const err: any = new Error('Autorização do Google Drive expirada (401).');
+    err.status = 401;
+    throw err;
   }
+  if (!res.ok) return null;
+  const data = await res.json() as any;
+  if (data.files && data.files.length > 0) return data.files[0];
+  return null;
 }
 
 async function serverCreateDriveFolder(token: string, folderName: string, parentId?: string): Promise<{ id: string; name: string; webViewLink?: string }> {
@@ -5099,7 +5100,11 @@ async function serverCreateDriveFolder(token: string, folderName: string, parent
     headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
     body: JSON.stringify(metadata),
   });
-  if (!res.ok) throw new Error(`Falha ao criar pasta no Drive (${res.status})`);
+  if (!res.ok) {
+    const err: any = new Error(`Falha ao criar pasta no Drive (${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
   return await res.json() as any;
 }
 
@@ -5137,45 +5142,91 @@ async function serverUploadFileToDrive(
   uniqueCode: string,
   description: string
 ) {
-  const boundary = `-------314159265358979323846_${Date.now()}`;
-  const delimiter = `\r\n--${boundary}\r\n`;
-  const closeDelimiter = `\r\n--${boundary}--`;
-
   const metadata = {
     name: fileName,
     parents: [folderId],
     description: description || `Código Único: ${uniqueCode}`,
   };
+  const effectiveMime = mimeType || 'application/octet-stream';
+  let data: any = null;
 
-  const metadataPart =
-    delimiter +
-    'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
-    JSON.stringify(metadata) +
-    delimiter +
-    `Content-Type: ${mimeType || 'application/octet-stream'}\r\n\r\n`;
+  // Use resumable upload for larger files (> 5 MB) so videos upload reliably
+  if (fileBuffer.length > 5 * 1024 * 1024) {
+    const initRes = await fetch(
+      `${DRIVE_UPLOAD_BASE}?uploadType=resumable&fields=id,name,mimeType,webViewLink,webContentLink,size`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json; charset=UTF-8',
+          'X-Upload-Content-Type': effectiveMime,
+          'X-Upload-Content-Length': String(fileBuffer.length),
+        },
+        body: JSON.stringify(metadata),
+      }
+    );
+    if (!initRes.ok) {
+      const errBody = await initRes.json().catch(() => ({}));
+      const err: any = new Error((errBody as any)?.error?.message || `Erro ao iniciar upload no Drive (${initRes.status})`);
+      err.status = initRes.status;
+      throw err;
+    }
+    const uploadUrl = initRes.headers.get('location');
+    if (!uploadUrl) {
+      throw new Error('Google Drive não retornou URL de upload resumável.');
+    }
+    const putRes = await fetch(uploadUrl, {
+      method: 'PUT',
+      headers: {
+        'Content-Type': effectiveMime,
+        'Content-Length': String(fileBuffer.length),
+      },
+      body: fileBuffer,
+    });
+    if (!putRes.ok) {
+      const errBody = await putRes.json().catch(() => ({}));
+      const err: any = new Error((errBody as any)?.error?.message || `Erro no upload resumável ao Drive (${putRes.status})`);
+      err.status = putRes.status;
+      throw err;
+    }
+    data = await putRes.json();
+  } else {
+    const boundary = `-------314159265358979323846_${Date.now()}`;
+    const delimiter = `\r\n--${boundary}\r\n`;
+    const closeDelimiter = `\r\n--${boundary}--`;
 
-  const payload = Buffer.concat([
-    Buffer.from(metadataPart, 'utf8'),
-    fileBuffer,
-    Buffer.from(closeDelimiter, 'utf8'),
-  ]);
+    const metadataPart =
+      delimiter +
+      'Content-Type: application/json; charset=UTF-8\r\n\r\n' +
+      JSON.stringify(metadata) +
+      delimiter +
+      `Content-Type: ${effectiveMime}\r\n\r\n`;
 
-  const res = await fetch(`${DRIVE_UPLOAD_BASE}?uploadType=multipart&fields=id,name,mimeType,webViewLink,webContentLink,size`, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${token}`,
-      'Content-Type': `multipart/related; boundary=${boundary}`,
-      'Content-Length': String(payload.length),
-    },
-    body: payload,
-  });
+    const payload = Buffer.concat([
+      Buffer.from(metadataPart, 'utf8'),
+      fileBuffer,
+      Buffer.from(closeDelimiter, 'utf8'),
+    ]);
 
-  if (!res.ok) {
-    const err = await res.json().catch(() => ({}));
-    throw new Error((err as any)?.error?.message || `Erro no upload ao Google Drive (${res.status})`);
+    const res = await fetch(`${DRIVE_UPLOAD_BASE}?uploadType=multipart&fields=id,name,mimeType,webViewLink,webContentLink,size`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${token}`,
+        'Content-Type': `multipart/related; boundary=${boundary}`,
+        'Content-Length': String(payload.length),
+      },
+      body: payload,
+    });
+
+    if (!res.ok) {
+      const errBody = await res.json().catch(() => ({}));
+      const err: any = new Error((errBody as any)?.error?.message || `Erro no upload ao Google Drive (${res.status})`);
+      err.status = res.status;
+      throw err;
+    }
+
+    data = await res.json() as any;
   }
-
-  const data = await res.json() as any;
 
   // Make public reader
   await fetch(`${DRIVE_API_BASE}/${data.id}/permissions`, {
@@ -5266,6 +5317,7 @@ async function getValidDriveServerToken(clientDriveToken?: string): Promise<stri
     if (clientDriveToken !== driveSettings.access_token) {
       db.updateDriveSettings({
         access_token: clientDriveToken,
+        token_expiry: Date.now() + 3500 * 1000,
         connected: true,
         account_email: driveSettings.account_email,
         account_name: driveSettings.account_name,
@@ -5275,7 +5327,7 @@ async function getValidDriveServerToken(clientDriveToken?: string): Promise<stri
   }
 
   const isTokenExpired = driveSettings.token_expiry ? Date.now() >= driveSettings.token_expiry : false;
-  let token = (driveSettings.access_token && isRealOAuthToken(driveSettings.access_token))
+  let token = !isTokenExpired && driveSettings.access_token && isRealOAuthToken(driveSettings.access_token)
     ? driveSettings.access_token
     : (process.env.GOOGLE_DRIVE_ACCESS_TOKEN && isRealOAuthToken(process.env.GOOGLE_DRIVE_ACCESS_TOKEN) ? process.env.GOOGLE_DRIVE_ACCESS_TOKEN : null);
 
@@ -5686,7 +5738,8 @@ apiRouter.post('/drive/ensure-folders', requireAuth, async (req: AuthenticatedRe
 
     if (!token) {
       return res.status(401).json({
-        error: 'Google Drive não autenticado. Clique em "Entrar com Google" para conectar sua conta.',
+        driveAuthRequired: true,
+        error: 'Autorização do Google Drive expirada ou ausente. Clique em "Sign in with Google" para reconectar.',
       });
     }
 
@@ -6270,7 +6323,8 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
     if (!token) {
       return res.status(401).json({
         status: 'error',
-        error: 'Google Drive não conectado. Clique em "Entrar com Google" para autorizar a importação das suas pastas.',
+        driveAuthRequired: true,
+        error: 'Google Drive não conectado ou sessão expirada. Clique em "Sign in with Google" para autorizar.',
       });
     }
 
@@ -6454,7 +6508,8 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
     if (!token) {
       return res.status(401).json({
         status: 'error',
-        error: 'Google Drive não conectado. Conecte sua conta Google antes de enviar os arquivos.',
+        driveAuthRequired: true,
+        error: 'Sessão do Google Drive expirada ou ausente. Clique em "Sign in with Google" ou informe um token válido para continuar.',
       });
     }
 
@@ -6478,8 +6533,14 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
       return res.status(404).json({ error: 'Nenhuma empresa encontrada para sincronizar.' });
     }
 
+    const maxBatchItems = Math.max(1, Math.min(8, Number(req.body?.batchSize) || 4));
+    const maxBatchBytes = 25 * 1024 * 1024;
+    let processedBytesInBatch = 0;
+
     let syncedCount = 0;
     let skippedCount = 0;
+    let remainingCount = 0;
+    let batchLimitReached = false;
     const syncedItems: any[] = [];
     const pendingBrowserMedia: Array<{
       id: string;
@@ -6557,6 +6618,11 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
             });
           }
           skippedCount++;
+          continue;
+        }
+
+        if (batchLimitReached) {
+          remainingCount++;
           continue;
         }
 
@@ -6693,6 +6759,7 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
           }
 
           syncedCount++;
+          processedBytesInBatch += fileBuffer.length;
           syncedItems.push({
             id: m.id,
             name: m.name,
@@ -6700,7 +6767,20 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
             drive_file_id: uploadRes.id,
             drive_view_url: m.drive_view_url,
           });
+
+          if (syncedCount >= maxBatchItems || processedBytesInBatch >= maxBatchBytes) {
+            batchLimitReached = true;
+          }
         } catch (upErr: any) {
+          if (upErr?.status === 401 || String(upErr?.message || '').includes('401') || String(upErr?.message || '').includes('Invalid Credentials')) {
+            serverDriveFolderCache.clear();
+            db.updateDriveSettings({ access_token: '', token_expiry: 0 });
+            return res.status(401).json({
+              status: 'error',
+              driveAuthRequired: true,
+              error: 'Autorização do Google Drive expirada. Clique em "Sign in with Google" para reconectar.',
+            });
+          }
           errors.push(`${m.name}: ${upErr.message || 'Erro ao enviar para Google Drive'}`);
         }
       }
@@ -6714,6 +6794,8 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
       status: 'ok',
       syncedCount,
       skippedCount,
+      remainingCount,
+      hasMore: remainingCount > 0,
       pendingBrowserCount: pendingBrowserMedia.length,
       pendingBrowserMedia,
       syncedItems,
@@ -6727,6 +6809,15 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
     });
   } catch (err: any) {
     console.error('[Drive Sync App Media] Error:', err);
+    if (err?.status === 401 || String(err?.message || '').includes('401') || String(err?.message || '').includes('Invalid Credentials')) {
+      serverDriveFolderCache.clear();
+      db.updateDriveSettings({ access_token: '', token_expiry: 0 });
+      return res.status(401).json({
+        status: 'error',
+        driveAuthRequired: true,
+        error: 'Autorização do Google Drive expirada. Clique em "Sign in with Google" para reconectar.',
+      });
+    }
     return res.status(500).json({
       status: 'error',
       error: err.message || 'Erro ao enviar arquivos do aplicativo para o Google Drive.',

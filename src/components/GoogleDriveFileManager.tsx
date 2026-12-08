@@ -401,13 +401,92 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
     });
   };
 
+  const ensureValidDriveSyncToken = async (explicitToken?: string): Promise<{ proceed: boolean; token?: string }> => {
+    let token = explicitToken || getCachedToken();
+    if (token) return { proceed: true, token };
+
+    const connCheck = await api.testDriveConnection().catch(() => null);
+    if (connCheck?.connected) {
+      return { proceed: true, token: undefined };
+    }
+
+    const newToken = await handleConnectGoogleDrive();
+    if (newToken) {
+      return { proceed: true, token: newToken };
+    }
+
+    setHasTokenInMemory(false);
+    setTokenModalOpen(true);
+    showToast('error', 'Sessão do Google Drive expirada. Conecte sua conta Google ou informe um token válido para sincronizar.');
+    return { proceed: false };
+  };
+
+  const pushAppAndIndexedDbMediaToDrive = async (token?: string, companyFilterId?: string) => {
+    let totalPushed = 0;
+    const syncErrors: string[] = [];
+    const rescuedIds = new Set<string>();
+    let batchRound = 0;
+    let hasMore = true;
+
+    while (hasMore && batchRound < 25) {
+      batchRound++;
+      const syncAppRes = await api.syncAppMediaToDrive(companyFilterId, token || undefined, 4);
+      totalPushed += syncAppRes.syncedCount || 0;
+      if (Array.isArray(syncAppRes.errors) && syncAppRes.errors.length > 0) {
+        syncErrors.push(...syncAppRes.errors);
+      }
+
+      if (Array.isArray(syncAppRes.pendingBrowserMedia) && syncAppRes.pendingBrowserMedia.length > 0) {
+        for (const pendingItem of syncAppRes.pendingBrowserMedia) {
+          if (rescuedIds.has(pendingItem.id)) continue;
+          rescuedIds.add(pendingItem.id);
+          try {
+            const cachedDataUrl = await getIndexedDbMedia(pendingItem);
+            if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
+              const upRes = await api.uploadDriveDocumentServer({
+                fileData: cachedDataUrl,
+                fileName: `${(pendingItem.name || 'midia').replace(/[^a-zA-Z0-9_-]/g, '_')}.${pendingItem.type === 'video' ? 'mp4' : 'jpg'}`,
+                mimeType: pendingItem.mime_type || (pendingItem.type === 'video' ? 'video/mp4' : 'image/jpeg'),
+                folderId: pendingItem.photosFolderId,
+                companyId: pendingItem.company_id,
+                title: pendingItem.name,
+                category: 'photo',
+                clientDriveToken: token || undefined,
+              });
+              if (upRes?.driveResult?.id) {
+                await api.updateCompanyMedia(pendingItem.id, {
+                  file_url: `/api/drive/stream/${upRes.driveResult.id}`,
+                  drive_file_id: upRes.driveResult.id,
+                  drive_folder_id: pendingItem.photosFolderId,
+                  drive_view_url: upRes.driveResult.webViewLink || upRes.document?.drive_view_url,
+                  drive_download_url: upRes.driveResult.webContentLink || upRes.document?.drive_download_url,
+                  unique_code: upRes.document?.unique_code || pendingItem.unique_code,
+                  source: 'drive',
+                }).catch(() => {});
+                totalPushed++;
+              }
+            }
+          } catch {}
+        }
+      }
+
+      hasMore = Boolean(syncAppRes.hasMore);
+      if (hasMore) {
+        showToast(
+          'info',
+          `Enviando arquivos para o Google Drive... (${totalPushed} salvo(s), restam ${syncAppRes.remainingCount || 'alguns'})`
+        );
+      }
+    }
+
+    return { totalPushed, syncErrors };
+  };
+
   // Sync / Ensure folders on Google Drive for all Clients (Empresas)
   const handleSyncAllClientFolders = async (explicitToken?: string) => {
-    let token = explicitToken || getCachedToken();
-    if (!token && !driveSettings.connected) {
-      token = await handleConnectGoogleDrive();
-      if (!token) return;
-    }
+    const auth = await ensureValidDriveSyncToken(explicitToken);
+    if (!auth.proceed) return;
+    const token = auth.token;
 
     const clientsToSync = isDevAdmin
       ? companies
@@ -422,7 +501,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       setIsSyncingHierarchy(true);
       showToast(
         'info',
-        `Sincronizando estrutura no Google Drive${driveSettings.account_email ? ` (${driveSettings.account_email})` : ''} para ${clientsToSync.length} cliente(s)...`
+        `Sincronizando pastas e arquivos no Google Drive${driveSettings.account_email ? ` (${driveSettings.account_email})` : ''}...`
       );
 
       let rootFolderUrl = driveSettings.root_folder_url || '';
@@ -445,16 +524,12 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
 
         // Se direto falhar ou sem token direto, usar proxy do servidor
         if (!structure) {
-          try {
-            const serverFolderRes = await api.ensureDriveClientFoldersServer({
-              clientName,
-              customRootName: driveSettings.root_folder_name,
-              clientDriveToken: token || undefined,
-            });
-            structure = serverFolderRes.structure;
-          } catch (srvErr: any) {
-            console.warn('Erro ao sincronizar pasta via servidor:', srvErr?.message);
-          }
+          const serverFolderRes = await api.ensureDriveClientFoldersServer({
+            clientName,
+            customRootName: driveSettings.root_folder_name,
+            clientDriveToken: token || undefined,
+          });
+          structure = serverFolderRes.structure;
         }
 
         if (structure?.rootFolder?.webViewLink) {
@@ -479,47 +554,13 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
         last_synced_at: new Date().toISOString(),
       };
       setDriveSettings((prev) => ({ ...prev, ...settingsUpdate }));
-      await api.updateDriveSettings(settingsUpdate);
+      await api.updateDriveSettings(settingsUpdate).catch(() => {});
 
       // Push any existing app media (disk, Firestore, R2, or browser IndexedDB) to Google Drive "📸 Fotos com Código Único"
-      let totalPushed = 0;
-      const syncAppRes = await api
-        .syncAppMediaToDrive(isDevAdmin ? undefined : currentCompanyId, token || undefined)
-        .catch(() => null);
-      if (syncAppRes) {
-        totalPushed += syncAppRes.syncedCount || 0;
-        if (Array.isArray(syncAppRes.pendingBrowserMedia) && syncAppRes.pendingBrowserMedia.length > 0) {
-          for (const pendingItem of syncAppRes.pendingBrowserMedia) {
-            try {
-              const cachedDataUrl = await getIndexedDbMedia(pendingItem);
-              if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
-                const upRes = await api.uploadDriveDocumentServer({
-                  fileData: cachedDataUrl,
-                  fileName: `${(pendingItem.name || 'midia').replace(/[^a-zA-Z0-9_-]/g, '_')}.${pendingItem.type === 'video' ? 'mp4' : 'jpg'}`,
-                  mimeType: pendingItem.mime_type || (pendingItem.type === 'video' ? 'video/mp4' : 'image/jpeg'),
-                  folderId: pendingItem.photosFolderId,
-                  companyId: pendingItem.company_id,
-                  title: pendingItem.name,
-                  category: 'photo',
-                  clientDriveToken: token || undefined,
-                });
-                if (upRes?.driveResult?.id) {
-                  await api.updateCompanyMedia(pendingItem.id, {
-                    file_url: `/api/drive/stream/${upRes.driveResult.id}`,
-                    drive_file_id: upRes.driveResult.id,
-                    drive_folder_id: pendingItem.photosFolderId,
-                    drive_view_url: upRes.driveResult.webViewLink || upRes.document?.drive_view_url,
-                    drive_download_url: upRes.driveResult.webContentLink || upRes.document?.drive_download_url,
-                    unique_code: upRes.document?.unique_code || pendingItem.unique_code,
-                    source: 'drive',
-                  }).catch(() => {});
-                  totalPushed++;
-                }
-              }
-            } catch {}
-          }
-        }
-      }
+      const { totalPushed, syncErrors } = await pushAppAndIndexedDbMediaToDrive(
+        token,
+        isDevAdmin ? undefined : currentCompanyId
+      );
 
       // Automatically scan for files uploaded directly to Drive on PC
       const importRes = await api
@@ -527,7 +568,9 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
         .catch(() => null);
 
       const totalImported = importRes?.totalImported || 0;
-      if (totalPushed > 0 && totalImported > 0) {
+      if (syncErrors.length > 0 && totalPushed === 0) {
+        showToast('error', `Falha ao enviar para o Drive: ${syncErrors[0]}`);
+      } else if (totalPushed > 0 && totalImported > 0) {
         showToast(
           'success',
           `${totalPushed} arquivo(s) do app enviado(s) para "📸 Fotos com Código Único" e ${totalImported} mídia(s) importada(s) do Drive!`
@@ -548,10 +591,14 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
           `Pastas organizadas no Google Drive (${driveSettings.account_email || 'Conta Google'})! Todos os arquivos já estão sincronizados.`
         );
       }
-      loadData();
+      await loadData();
     } catch (err: any) {
       console.warn('Sync notice:', err);
-      showToast('error', `Erro ao sincronizar pastas no Drive: ${err?.message || err}`);
+      if (err?.driveAuthRequired || err?.status === 401 || String(err?.message || '').includes('expirada')) {
+        setHasTokenInMemory(false);
+        setTokenModalOpen(true);
+      }
+      showToast('error', err?.message || 'Erro ao sincronizar pastas no Drive.');
     } finally {
       setIsSyncingHierarchy(false);
     }
@@ -559,58 +606,24 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
 
   // Bidirectional Sync: Push app files to Google Drive Fotos folder + Scan and Import files from Drive
   const handleScanAndImportMedia = async () => {
+    const auth = await ensureValidDriveSyncToken();
+    if (!auth.proceed) return;
+    const token = auth.token;
+
     try {
-      let token = getCachedToken();
-      if (!token && !driveSettings.connected) {
-        token = await handleConnectGoogleDrive();
-        if (!token) return;
-      }
       setIsScanningDrive(true);
       showToast('info', 'Sincronizando arquivos do aplicativo com o Google Drive...');
 
-      let totalPushed = 0;
-      const syncAppRes = await api
-        .syncAppMediaToDrive(isDevAdmin ? undefined : currentCompanyId, token || undefined)
-        .catch(() => null);
-
-      if (syncAppRes) {
-        totalPushed += syncAppRes.syncedCount || 0;
-        if (Array.isArray(syncAppRes.pendingBrowserMedia) && syncAppRes.pendingBrowserMedia.length > 0) {
-          for (const pendingItem of syncAppRes.pendingBrowserMedia) {
-            try {
-              const cachedDataUrl = await getIndexedDbMedia(pendingItem);
-              if (cachedDataUrl && cachedDataUrl.startsWith('data:') && pendingItem.photosFolderId) {
-                const upRes = await api.uploadDriveDocumentServer({
-                  fileData: cachedDataUrl,
-                  fileName: `${(pendingItem.name || 'midia').replace(/[^a-zA-Z0-9_-]/g, '_')}.${pendingItem.type === 'video' ? 'mp4' : 'jpg'}`,
-                  mimeType: pendingItem.mime_type || (pendingItem.type === 'video' ? 'video/mp4' : 'image/jpeg'),
-                  folderId: pendingItem.photosFolderId,
-                  companyId: pendingItem.company_id,
-                  title: pendingItem.name,
-                  category: 'photo',
-                  clientDriveToken: token || undefined,
-                });
-                if (upRes?.driveResult?.id) {
-                  await api.updateCompanyMedia(pendingItem.id, {
-                    file_url: `/api/drive/stream/${upRes.driveResult.id}`,
-                    drive_file_id: upRes.driveResult.id,
-                    drive_folder_id: pendingItem.photosFolderId,
-                    drive_view_url: upRes.driveResult.webViewLink || upRes.document?.drive_view_url,
-                    drive_download_url: upRes.driveResult.webContentLink || upRes.document?.drive_download_url,
-                    unique_code: upRes.document?.unique_code || pendingItem.unique_code,
-                    source: 'drive',
-                  }).catch(() => {});
-                  totalPushed++;
-                }
-              }
-            } catch {}
-          }
-        }
-      }
+      const { totalPushed, syncErrors } = await pushAppAndIndexedDbMediaToDrive(
+        token,
+        isDevAdmin ? undefined : currentCompanyId
+      );
 
       const res = await api.scanAndImportDriveMedia(isDevAdmin ? undefined : currentCompanyId);
       const totalImported = res?.totalImported || 0;
-      if (totalPushed > 0 && totalImported > 0) {
+      if (syncErrors.length > 0 && totalPushed === 0) {
+        showToast('error', `Falha ao enviar para o Drive: ${syncErrors[0]}`);
+      } else if (totalPushed > 0 && totalImported > 0) {
         showToast('success', `${totalPushed} foto(s) enviada(s) para o Drive e ${totalImported} importada(s) do Drive!`);
         await loadData();
       } else if (totalPushed > 0) {
@@ -623,7 +636,11 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
         showToast('error', res?.error || 'Erro ao sincronizar arquivos do Google Drive.');
       }
     } catch (err: any) {
-      showToast('error', err?.message || 'Falha ao buscar mídias do Google Drive.');
+      if (err?.driveAuthRequired || err?.status === 401 || String(err?.message || '').includes('expirada')) {
+        setHasTokenInMemory(false);
+        setTokenModalOpen(true);
+      }
+      showToast('error', err?.message || 'Falha ao sincronizar mídias com o Google Drive.');
     } finally {
       setIsScanningDrive(false);
     }
