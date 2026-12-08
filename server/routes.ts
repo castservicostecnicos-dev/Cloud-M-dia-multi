@@ -211,7 +211,10 @@ apiRouter.post('/auth/login', async (req, res) => {
 
     let player = findActivePlayer(data);
     if (!player) {
-      await db.syncFromFirestore(true).catch(() => false);
+      await Promise.race([
+        db.syncFromFirestore(true).catch(() => false),
+        new Promise<boolean>((resolve) => setTimeout(() => resolve(false), 3000)),
+      ]);
       data = db.getData();
       player = findActivePlayer(data);
     }

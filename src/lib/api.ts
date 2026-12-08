@@ -78,8 +78,10 @@ export async function clearAppCachesAndReload(): Promise<void> {
   }
 }
 
-async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
-  const isLoginRequest = endpoint.split('?')[0] === '/auth/login';
+async function request<T>(endpoint: string, options: RequestInit = {}, retryAttempt = 0): Promise<T> {
+  const pathOnly = endpoint.split('?')[0];
+  const isLoginRequest = pathOnly === '/auth/login';
+  const isAuthEndpoint = pathOnly.startsWith('/auth/');
   const token = isLoginRequest ? null : getStoredToken();
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -133,7 +135,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     endpoint.includes('/drive/') ||
     endpoint.includes('/sync') ||
     endpoint.includes('/integrity');
-  const timeoutMs = isUploadEndpoint ? 180000 : isSlowEndpoint ? 90000 : 15000;
+  const timeoutMs = isUploadEndpoint ? 180000 : isSlowEndpoint ? 90000 : isAuthEndpoint ? 65000 : 25000;
   const controller = new AbortController();
   const timeoutTimer = setTimeout(() => controller.abort(), timeoutMs);
   let networkError: any = null;
@@ -147,6 +149,17 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
     });
     clearTimeout(timeoutTimer);
     contentType = (response.headers.get('content-type') || '').toLowerCase();
+
+    // Retry transient cold-start gateway responses (502/503/504) once on login before failing/falling back
+    if (
+      isLoginRequest &&
+      !isExplicitStaticHost &&
+      retryAttempt < 1 &&
+      (response.status === 502 || response.status === 503 || response.status === 504)
+    ) {
+      await new Promise((resolve) => setTimeout(resolve, 2000));
+      return await request<T>(endpoint, options, retryAttempt + 1);
+    }
 
     // If server returned HTML (e.g. index.html SPA rewrite on static host or transient 502 proxy page)
     if (contentType.includes('text/html')) {
@@ -196,6 +209,11 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   }
 
   if (!response || parseFailed) {
+    // On login network hiccup (not user/timeout abort), retry once quickly if server was waking up
+    if (isLoginRequest && !isExplicitStaticHost && retryAttempt < 1 && networkError?.name !== 'AbortError') {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      return await request<T>(endpoint, options, retryAttempt + 1);
+    }
     if (isUploadEndpoint || (!isExplicitStaticHost && !isUsingDecoupledFallback())) {
       const msg =
         networkError?.name === 'AbortError'
@@ -212,6 +230,8 @@ async function request<T>(endpoint: string, options: RequestInit = {}): Promise<
   return data as T;
 }
 
+let lastWakeUpPingAt = 0;
+
 function ensureArray<T>(val: any, fallbackKey?: string): T[] {
   if (Array.isArray(val)) return val;
   if (fallbackKey && val && Array.isArray(val[fallbackKey])) return val[fallbackKey];
@@ -219,6 +239,22 @@ function ensureArray<T>(val: any, fallbackKey?: string): T[] {
 }
 
 export const api = {
+  wakeUpServer: () => {
+    if (isExplicitStaticHost) return;
+    const now = Date.now();
+    if (now - lastWakeUpPingAt < 20000) return;
+    lastWakeUpPingAt = now;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 55000);
+    fetch(`${API_BASE_URL}/health`, {
+      method: 'GET',
+      cache: 'no-store',
+      signal: controller.signal,
+    })
+      .catch(() => {})
+      .finally(() => clearTimeout(timer));
+  },
+
   // Auth
   login: (credentials: { email?: string; password?: string; playerCode?: string; playerToken?: string; token?: string }) =>
     request<{ token: string; user: User; company?: { id: string; name: string }; player?: Player }>('/auth/login', {

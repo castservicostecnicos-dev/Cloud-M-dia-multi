@@ -304,9 +304,11 @@ function createCleanLightweightDb(dbData: any) {
 }
 
 async function fetchFirestoreDocumentViaRest(): Promise<any | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3500);
   try {
     const url = `https://firestore.googleapis.com/v1/projects/${PRIMARY_FIRESTORE_CONFIG.projectId}/databases/${PRIMARY_FIRESTORE_CONFIG.firestoreDatabaseId}/documents/${COLLECTION_NAME}/${DOCUMENT_ID}?key=${PRIMARY_FIRESTORE_CONFIG.apiKey}`;
-    const res = await fetch(url);
+    const res = await fetch(url, { signal: controller.signal });
     if (!res.ok) return null;
     const json = await res.json();
     const rawData = json?.fields?.data?.stringValue;
@@ -315,6 +317,8 @@ async function fetchFirestoreDocumentViaRest(): Promise<any | null> {
     }
   } catch (e) {
     console.warn('[ClientFallback] Direct REST fetch error:', e);
+  } finally {
+    clearTimeout(timer);
   }
   return null;
 }

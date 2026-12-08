@@ -15,7 +15,12 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, showToast 
   const [password, setPassword] = useState('');
   const [playerCode, setPlayerCode] = useState('');
   const [loading, setLoading] = useState(false);
+  const [slowLoginHint, setSlowLoginHint] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
+
+  useEffect(() => {
+    api.wakeUpServer();
+  }, []);
 
   // Forgot password modal
   const [forgotOpen, setForgotOpen] = useState(false);
@@ -45,6 +50,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, showToast 
     e.preventDefault();
     setErrorMessage('');
     setLoading(true);
+    setSlowLoginHint(false);
+
+    const slowTimer = window.setTimeout(() => {
+      setSlowLoginHint(true);
+    }, 4000);
 
     try {
       const payload = mode === 'standard' ? { email, password } : { playerCode };
@@ -64,6 +74,8 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, showToast 
     } catch (err: any) {
       setErrorMessage(err.message || 'Erro ao efetuar login.');
     } finally {
+      window.clearTimeout(slowTimer);
+      setSlowLoginHint(false);
       setLoading(false);
     }
   };
@@ -230,7 +242,7 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, showToast 
               className="mt-2 flex w-full items-center justify-center gap-2 rounded-lg bg-blue-600 px-4 py-3 text-xs font-bold uppercase tracking-wider text-white shadow-md hover:bg-blue-500 focus:outline-none transition cursor-pointer disabled:opacity-50"
             >
               {loading ? (
-                <span>Entrando...</span>
+                <span>{slowLoginHint ? 'Iniciando servidor, aguarde...' : 'Entrando...'}</span>
               ) : (
                 <>
                   <span>Entrar</span>
@@ -238,6 +250,11 @@ export const LoginView: React.FC<LoginViewProps> = ({ onLoginSuccess, showToast 
                 </>
               )}
             </button>
+            {loading && slowLoginHint && (
+              <p className="text-center text-[11px] text-slate-400">
+                Conectando ao servidor. Na primeira abertura após inatividade isso pode levar até 40 segundos.
+              </p>
+            )}
           </form>
         </div>
       </div>
