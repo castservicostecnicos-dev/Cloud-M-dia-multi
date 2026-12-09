@@ -423,6 +423,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
 
   const pushAppAndIndexedDbMediaToDrive = async (token?: string, companyFilterId?: string) => {
     let totalPushed = 0;
+    let totalDeletedFromDrive = 0;
     const syncErrors: string[] = [];
     const rescuedIds = new Set<string>();
     let batchRound = 0;
@@ -432,6 +433,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       batchRound++;
       const syncAppRes = await api.syncAppMediaToDrive(companyFilterId, token || undefined, 4);
       totalPushed += syncAppRes.syncedCount || 0;
+      totalDeletedFromDrive += syncAppRes.deletedFromDriveCount || 0;
       if (Array.isArray(syncAppRes.errors) && syncAppRes.errors.length > 0) {
         syncErrors.push(...syncAppRes.errors);
       }
@@ -479,7 +481,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       }
     }
 
-    return { totalPushed, syncErrors };
+    return { totalPushed, totalDeletedFromDrive, syncErrors };
   };
 
   // Sync / Ensure folders on Google Drive for all Clients (Empresas)
@@ -557,7 +559,7 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       await api.updateDriveSettings(settingsUpdate).catch(() => {});
 
       // Push any existing app media (disk, Firestore, R2, or browser IndexedDB) to Google Drive "📸 Fotos com Código Único"
-      const { totalPushed, syncErrors } = await pushAppAndIndexedDbMediaToDrive(
+      const { totalPushed, totalDeletedFromDrive: deletedPushCount, syncErrors } = await pushAppAndIndexedDbMediaToDrive(
         token,
         isDevAdmin ? undefined : currentCompanyId
       );
@@ -568,23 +570,16 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
         .catch(() => null);
 
       const totalImported = importRes?.totalImported || 0;
-      if (syncErrors.length > 0 && totalPushed === 0) {
-        showToast('error', `Falha ao enviar para o Drive: ${syncErrors[0]}`);
-      } else if (totalPushed > 0 && totalImported > 0) {
-        showToast(
-          'success',
-          `${totalPushed} arquivo(s) do app enviado(s) para "📸 Fotos com Código Único" e ${totalImported} mídia(s) importada(s) do Drive!`
-        );
-      } else if (totalPushed > 0) {
-        showToast(
-          'success',
-          `${totalPushed} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" do Google Drive com código único!`
-        );
-      } else if (totalImported > 0) {
-        showToast(
-          'success',
-          `Pastas organizadas e ${totalImported} nova(s) mídia(s) do Google Drive importada(s) com sucesso para o celular e TVs!`
-        );
+      const totalDeletedFromDrive = deletedPushCount + (importRes?.deletedFromDriveCount || 0);
+      const summaryParts: string[] = [];
+      if (totalPushed > 0) summaryParts.push(`${totalPushed} enviado(s) para "📸 Fotos com Código Único"`);
+      if (totalImported > 0) summaryParts.push(`${totalImported} mídia(s) importada(s) do Drive`);
+      if (totalDeletedFromDrive > 0) summaryParts.push(`${totalDeletedFromDrive} excluída(s) do Google Drive para liberar espaço`);
+
+      if (syncErrors.length > 0 && totalPushed === 0 && totalDeletedFromDrive === 0) {
+        showToast('error', `Falha ao sincronizar com o Drive: ${syncErrors[0]}`);
+      } else if (summaryParts.length > 0) {
+        showToast('success', `${summaryParts.join(', ')}!`);
       } else {
         showToast(
           'success',
@@ -614,20 +609,23 @@ export const GoogleDriveFileManager: React.FC<GoogleDriveFileManagerProps> = ({
       setIsScanningDrive(true);
       showToast('info', 'Sincronizando arquivos do aplicativo com o Google Drive...');
 
-      const { totalPushed, syncErrors } = await pushAppAndIndexedDbMediaToDrive(
+      const { totalPushed, totalDeletedFromDrive: deletedPushCount, syncErrors } = await pushAppAndIndexedDbMediaToDrive(
         token,
         isDevAdmin ? undefined : currentCompanyId
       );
 
       const res = await api.scanAndImportDriveMedia(isDevAdmin ? undefined : currentCompanyId);
       const totalImported = res?.totalImported || 0;
-      if (syncErrors.length > 0 && totalPushed === 0) {
-        showToast('error', `Falha ao enviar para o Drive: ${syncErrors[0]}`);
-      } else if (totalPushed > 0 && totalImported > 0) {
-        showToast('success', `${totalPushed} foto(s) enviada(s) para o Drive e ${totalImported} importada(s) do Drive!`);
-        await loadData();
-      } else if (totalPushed > 0) {
-        showToast('success', `${totalPushed} arquivo(s) do aplicativo enviado(s) para "📸 Fotos com Código Único" no Google Drive!`);
+      const totalDeletedFromDrive = deletedPushCount + (res?.deletedFromDriveCount || 0);
+      const summaryParts: string[] = [];
+      if (totalPushed > 0) summaryParts.push(`${totalPushed} arquivo(s) enviado(s) para o Drive`);
+      if (totalImported > 0) summaryParts.push(`${totalImported} importado(s) do Drive`);
+      if (totalDeletedFromDrive > 0) summaryParts.push(`${totalDeletedFromDrive} apagado(s) do Google Drive para liberar espaço`);
+
+      if (syncErrors.length > 0 && totalPushed === 0 && totalDeletedFromDrive === 0) {
+        showToast('error', `Falha ao sincronizar com o Drive: ${syncErrors[0]}`);
+      } else if (summaryParts.length > 0) {
+        showToast('success', `${summaryParts.join(', ')}!`);
         await loadData();
       } else if (res?.status === 'ok') {
         showToast('success', res.message);

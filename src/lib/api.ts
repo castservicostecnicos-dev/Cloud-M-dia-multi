@@ -96,7 +96,7 @@ async function request<T>(endpoint: string, options: RequestInit = {}, retryAtte
     headers['Authorization'] = `Bearer ${token}`;
   }
 
-  if (endpoint.includes('/drive/') || endpoint.includes('/upload')) {
+  if (endpoint.includes('/drive/') || endpoint.includes('/upload') || endpoint.includes('/company/media')) {
     const driveToken = getInMemoryDriveToken();
     if (driveToken && isRealOAuthToken(driveToken)) {
       headers['X-Drive-Access-Token'] = driveToken;
@@ -492,7 +492,13 @@ export const api = {
   updateCompanyMedia: (id: string, data: Partial<Media>) =>
     request<Media>(`/company/media/${id}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteCompanyMedia: (id: string) =>
-    request<{ message: string }>(`/company/media/${id}`, { method: 'DELETE' }),
+    request<{
+      message: string;
+      deletedId?: string;
+      deletedFromDrive?: boolean;
+      queuedDriveDelete?: boolean;
+      driveIds?: string[];
+    }>(`/company/media/${id}`, { method: 'DELETE' }),
   addMediaToAllPlaylists: (
     mediaId: string,
     params?: { duration?: number; restartPlayers?: boolean; forceDuplicate?: boolean }
@@ -839,6 +845,7 @@ export const api = {
     request<{
       status: string;
       totalImported: number;
+      deletedFromDriveCount?: number;
       importedItems: any[];
       message: string;
       error?: string;
@@ -851,6 +858,7 @@ export const api = {
       status: string;
       syncedCount: number;
       skippedCount: number;
+      deletedFromDriveCount?: number;
       remainingCount?: number;
       hasMore?: boolean;
       pendingBrowserCount: number;

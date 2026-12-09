@@ -69,7 +69,7 @@ import { MediaThumbnail } from '../components/MediaThumbnail';
 import { MediaPreviewModal } from '../components/MediaPreviewModal';
 import { PlayerDiagnosticView, DiagnosticPlayerData } from '../components/PlayerDiagnosticView';
 import { CloudflareR2ConfigModal } from '../components/CloudflareR2ConfigModal';
-import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken, hasActiveSession, setCustomOAuthClientId } from '../lib/googleDrive';
+import { resolveMediaDisplayUrl, getCachedToken, setCachedAccessToken, initAuth, googleSignIn, setManualDriveToken, isRealOAuthToken, hasActiveSession, setCustomOAuthClientId, deleteDriveFile } from '../lib/googleDrive';
 import { registerBackHandler } from '../lib/backNavigation';
 import { saveIndexedDbMedia, deleteIndexedDbMedia, getIndexedDbMedia } from '../lib/indexedDbMedia';
 
@@ -1116,6 +1116,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
       showToast('info', 'Enviando fotos do app para o Google Drive e sincronizando pastas...');
 
       let pushedCount = 0;
+      let deletedFromDriveCount = 0;
       const syncErrors: string[] = [];
       const rescuedIds = new Set<string>();
       let round = 0;
@@ -1125,6 +1126,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
         round++;
         const pushRes = await api.syncAppMediaToDrive(targetCompanyId, token || undefined, 4);
         pushedCount += pushRes.syncedCount || 0;
+        deletedFromDriveCount += pushRes.deletedFromDriveCount || 0;
         if (Array.isArray(pushRes.errors) && pushRes.errors.length > 0) {
           syncErrors.push(...pushRes.errors);
         }
@@ -1175,12 +1177,16 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
       const res = await api.scanAndImportDriveMedia(targetCompanyId);
       await loadData();
       const importedCount = res?.totalImported || 0;
-      if (syncErrors.length > 0 && pushedCount === 0) {
-        showToast('error', `Erro ao enviar para o Google Drive: ${syncErrors[0]}`);
-      } else if (pushedCount > 0 && importedCount > 0) {
-        showToast('success', `${pushedCount} foto(s) salva(s) em "📸 Fotos com Código Único" e ${importedCount} importada(s) do Drive!`);
-      } else if (pushedCount > 0) {
-        showToast('success', `${pushedCount} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" no Google Drive!`);
+      deletedFromDriveCount += res?.deletedFromDriveCount || 0;
+      const summaryParts: string[] = [];
+      if (pushedCount > 0) summaryParts.push(`${pushedCount} arquivo(s) enviado(s) para "📸 Fotos com Código Único"`);
+      if (importedCount > 0) summaryParts.push(`${importedCount} importado(s) do Drive`);
+      if (deletedFromDriveCount > 0) summaryParts.push(`${deletedFromDriveCount} apagado(s) do Google Drive para liberar espaço`);
+
+      if (syncErrors.length > 0 && pushedCount === 0 && deletedFromDriveCount === 0) {
+        showToast('error', `Erro ao sincronizar com o Google Drive: ${syncErrors[0]}`);
+      } else if (summaryParts.length > 0) {
+        showToast('success', `${summaryParts.join(', ')}!`);
       } else if (res?.status === 'error') {
         showToast('error', res.error || 'Reconecte sua conta Google Drive para sincronizar.');
         setDriveTokenModalOpen(true);
@@ -2503,7 +2509,7 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
     setConfirmData({
       isOpen: true,
       title: 'Excluir Mídia',
-      message: `Tem certeza que deseja excluir a mídia "${media.name}"? Ela será removida da nuvem, do aplicativo e de todas as playlists permanentemente.`,
+      message: `Tem certeza que deseja excluir a mídia "${media.name}"? Ela será removida do aplicativo, da nuvem, do Google Drive e de todas as playlists permanentemente.`,
       action: async () => {
         try {
           // Immediately purge from client state so UI never reflects the deleted media
@@ -2570,7 +2576,25 @@ export const CompanyDashboard: React.FC<CompanyDashboardProps> = ({
           } catch {}
 
           const res = await api.deleteCompanyMedia(media.id);
-          showToast('success', res.message);
+
+          // If backend couldn't delete from Drive (e.g. token only in client memory), try directly from browser
+          let clientDeletedDrive = false;
+          const driveId = media.drive_file_id && !String(media.drive_file_id).startsWith('local-') && !String(media.drive_file_id).startsWith('file-')
+            ? String(media.drive_file_id)
+            : '';
+          if (driveId && !res.deletedFromDrive) {
+            const driveToken = getCachedToken();
+            if (driveToken && isRealOAuthToken(driveToken)) {
+              clientDeletedDrive = await deleteDriveFile(driveToken, driveId).catch(() => false);
+            }
+          }
+
+          showToast(
+            'success',
+            clientDeletedDrive && !res.deletedFromDrive
+              ? `Mídia "${media.name}" excluída do aplicativo e do Google Drive!`
+              : res.message
+          );
           setConfirmData((p) => ({ ...p, isOpen: false }));
           loadData();
 

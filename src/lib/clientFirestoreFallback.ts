@@ -1546,8 +1546,74 @@ export async function handleClientFallbackRequest(
       }
     }
 
+    // Delete from Google Drive if token available, or queue for next sync
+    const driveIdsToDelete = new Set<string>();
+    const collectDriveId = (item: any) => {
+      if (!item) return;
+      if (item.drive_file_id && !String(item.drive_file_id).startsWith('local-') && !String(item.drive_file_id).startsWith('file-')) {
+        driveIdsToDelete.add(String(item.drive_file_id));
+      }
+      const url = String(item.file_url || '');
+      const m = url.match(/\/api\/drive\/stream\/([a-zA-Z0-9_-]{10,})/) || url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/) || url.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]{10,})/);
+      if (m?.[1]) driveIdsToDelete.add(m[1]);
+    };
+    collectDriveId(targetMedia);
+    if (Array.isArray(dbData.drive_documents)) {
+      for (const d of dbData.drive_documents) {
+        if ((targetMedia?.drive_file_id && d.drive_file_id === targetMedia.drive_file_id) || (targetMedia?.unique_code && d.unique_code === targetMedia.unique_code)) {
+          collectDriveId(d);
+        }
+      }
+      dbData.drive_documents = dbData.drive_documents.filter((d: any) => !(
+        (targetMedia?.drive_file_id && d.drive_file_id === targetMedia.drive_file_id) ||
+        (d.drive_file_id && driveIdsToDelete.has(d.drive_file_id)) ||
+        (targetMedia?.unique_code && d.unique_code === targetMedia.unique_code)
+      ));
+    }
+
+    let deletedFromDrive = false;
+    let queuedDriveDelete = false;
+    if (driveIdsToDelete.size > 0) {
+      dbData.pending_drive_deletes = dbData.pending_drive_deletes || [];
+      try {
+        const { getCachedToken, deleteDriveFile, isRealOAuthToken } = await import('./googleDrive');
+        const headerToken = (options.headers as Record<string, string> | undefined)?.['X-Drive-Access-Token'];
+        const driveToken = headerToken && isRealOAuthToken(headerToken) ? headerToken : getCachedToken();
+        for (const driveId of driveIdsToDelete) {
+          if (driveToken && isRealOAuthToken(driveToken)) {
+            const ok = await deleteDriveFile(driveToken, driveId).catch(() => false);
+            if (ok) {
+              deletedFromDrive = true;
+              dbData.pending_drive_deletes = dbData.pending_drive_deletes.filter((p: string) => p !== driveId);
+              continue;
+            }
+          }
+          if (!dbData.pending_drive_deletes.includes(driveId)) {
+            dbData.pending_drive_deletes.push(driveId);
+          }
+          queuedDriveDelete = true;
+        }
+      } catch {
+        for (const driveId of driveIdsToDelete) {
+          if (!dbData.pending_drive_deletes.includes(driveId)) {
+            dbData.pending_drive_deletes.push(driveId);
+          }
+          queuedDriveDelete = true;
+        }
+      }
+    }
+
     await saveCloudDb(dbData);
-    return { message: 'Mídia excluída com sucesso do app e da nuvem Cloudflare R2.' };
+    return {
+      message: deletedFromDrive
+        ? 'Mídia excluída com sucesso do app, do Google Drive e da nuvem.'
+        : queuedDriveDelete
+        ? 'Mídia excluída do app! Ela será apagada do Google Drive na próxima sincronização.'
+        : 'Mídia excluída com sucesso do app e da nuvem Cloudflare R2.',
+      deletedFromDrive,
+      queuedDriveDelete,
+      driveIds: Array.from(driveIdsToDelete),
+    };
   }
 
   if (pathOnly === '/company/playlists' && method === 'POST') {
@@ -2321,15 +2387,58 @@ export async function handleClientFallbackRequest(
   }
 
   if (pathOnly === '/drive/scan-and-import' && method === 'POST') {
+    let deletedFromDriveCount = 0;
+    if (Array.isArray(dbData.pending_drive_deletes) && dbData.pending_drive_deletes.length > 0) {
+      try {
+        const { getCachedToken, deleteDriveFile, isRealOAuthToken } = await import('./googleDrive');
+        const headerToken = (options.headers as Record<string, string> | undefined)?.['X-Drive-Access-Token'];
+        const driveToken = headerToken && isRealOAuthToken(headerToken) ? headerToken : getCachedToken();
+        if (driveToken && isRealOAuthToken(driveToken)) {
+          const remaining: string[] = [];
+          for (const pid of dbData.pending_drive_deletes) {
+            const ok = await deleteDriveFile(driveToken, pid).catch(() => false);
+            if (ok) deletedFromDriveCount++;
+            else remaining.push(pid);
+          }
+          dbData.pending_drive_deletes = remaining;
+          await saveCloudDb(dbData);
+        }
+      } catch {}
+    }
     return {
       status: 'ok',
       totalImported: (dbData.drive_documents || []).length,
+      deletedFromDriveCount,
       importedItems: dbData.drive_documents || [],
-      message: 'Mídias sincronizadas com sucesso com o banco de dados da nuvem!',
+      message:
+        deletedFromDriveCount > 0
+          ? `${deletedFromDriveCount} arquivo(s) apagado(s) do Google Drive para liberar espaço e mídias sincronizadas!`
+          : 'Mídias sincronizadas com sucesso com o banco de dados da nuvem!',
     };
   }
 
   if (pathOnly === '/drive/sync-app-media' && method === 'POST') {
+    let deletedFromDriveCount = 0;
+    if (Array.isArray(dbData.pending_drive_deletes) && dbData.pending_drive_deletes.length > 0) {
+      try {
+        const { getCachedToken, deleteDriveFile, isRealOAuthToken } = await import('./googleDrive');
+        const driveToken =
+          body?.clientDriveToken && isRealOAuthToken(body.clientDriveToken)
+            ? body.clientDriveToken
+            : getCachedToken();
+        if (driveToken && isRealOAuthToken(driveToken)) {
+          const remaining: string[] = [];
+          for (const pid of dbData.pending_drive_deletes) {
+            const ok = await deleteDriveFile(driveToken, pid).catch(() => false);
+            if (ok) deletedFromDriveCount++;
+            else remaining.push(pid);
+          }
+          dbData.pending_drive_deletes = remaining;
+          await saveCloudDb(dbData);
+        }
+      } catch {}
+    }
+
     const targetCompId = body?.companyId || activeCompanyId;
     const compMedias = (dbData.media || []).filter(
       (m: any) => (!targetCompId || m.company_id === targetCompId) && (m.type === 'image' || m.type === 'video')
@@ -2350,13 +2459,17 @@ export async function handleClientFallbackRequest(
       status: 'ok',
       syncedCount: 0,
       skippedCount: compMedias.length - pendingBrowserMedia.length,
+      deletedFromDriveCount,
       pendingBrowserCount: pendingBrowserMedia.length,
       pendingBrowserMedia,
       syncedItems: [],
       errors: [],
-      message: pendingBrowserMedia.length > 0
-        ? `${pendingBrowserMedia.length} arquivo(s) pendente(s) no cache local para envio ao Drive.`
-        : 'Todas as mídias já estão sincronizadas.',
+      message:
+        deletedFromDriveCount > 0
+          ? `${deletedFromDriveCount} arquivo(s) apagado(s) do Google Drive para liberar espaço.`
+          : pendingBrowserMedia.length > 0
+          ? `${pendingBrowserMedia.length} arquivo(s) pendente(s) no cache local para envio ao Drive.`
+          : 'Todas as mídias já estão sincronizadas.',
     };
   }
 

@@ -635,6 +635,7 @@ export interface DatabaseSchema {
   sessions?: AuthSession[];
   deleted_media_ids?: string[];
   deleted_playlist_ids?: string[];
+  pending_drive_deletes?: string[];
   seeded_companies?: string[];
 }
 
@@ -927,6 +928,10 @@ class DatabaseStore {
           this.data.deleted_media_ids = [];
           changed = true;
         }
+        if (!this.data.pending_drive_deletes) {
+          this.data.pending_drive_deletes = [];
+          changed = true;
+        }
         if (!this.data.seeded_companies) {
           this.data.seeded_companies = (this.data.companies || []).map((c) => c.id);
           changed = true;
@@ -1135,6 +1140,9 @@ class DatabaseStore {
           sessions: Array.from(sessionMap.values()).slice(-200),
           deleted_media_ids: combinedDeletedIds,
           deleted_playlist_ids: combinedDeletedPlaylistIds,
+          pending_drive_deletes: Array.from(
+            new Set([...(cloudData.pending_drive_deletes || []), ...(localData.pending_drive_deletes || [])])
+          ).filter(Boolean),
           seeded_companies: combinedSeededCompanies,
         };
 
@@ -1277,6 +1285,9 @@ class DatabaseStore {
           proof_of_play_logs: this.mergeById(cloudData.proof_of_play_logs || [], localData.proof_of_play_logs || []).slice(-5000),
           deleted_media_ids: combinedDeletedIds,
           deleted_playlist_ids: combinedDeletedPlaylistIds,
+          pending_drive_deletes: Array.from(
+            new Set([...(cloudData.pending_drive_deletes || []), ...(localData.pending_drive_deletes || [])])
+          ).filter(Boolean),
         };
 
         try {

@@ -3021,10 +3021,6 @@ apiRouter.delete('/company/media/:id', requireAuth, requireRole('company', 'admi
     }
   }
 
-  if (targetMedia.drive_file_id && data.drive_documents) {
-    data.drive_documents = data.drive_documents.filter((d) => d.drive_file_id !== targetMedia.drive_file_id);
-  }
-
   // Clean all playlist items
   data.playlists = data.playlists.map((pl) => ({
     ...pl,
@@ -3088,11 +3084,58 @@ apiRouter.delete('/company/media/:id', requireAuth, requireRole('company', 'admi
     }
   }
 
-  // 7. Clear cached integrity audit reports so "Ver Detalhes" NEVER displays deleted media!
+  // 7. Delete from Google Drive immediately if connected (or queue for next sync)
+  const driveIdsToDelete = new Set<string>();
+  const directMediaDriveId = extractRealDriveFileId(targetMedia);
+  if (directMediaDriveId) {
+    driveIdsToDelete.add(directMediaDriveId);
+  }
+  if (data.drive_documents && data.drive_documents.length > 0) {
+    for (const d of data.drive_documents) {
+      const matchesDriveId = Boolean(targetMedia.drive_file_id && d.drive_file_id === targetMedia.drive_file_id);
+      const matchesUniqueCode = Boolean(targetMedia.unique_code && d.unique_code === targetMedia.unique_code);
+      if (matchesDriveId || matchesUniqueCode) {
+        const docDriveId = extractRealDriveFileId(d);
+        if (docDriveId) driveIdsToDelete.add(docDriveId);
+      }
+    }
+    data.drive_documents = data.drive_documents.filter((d) => {
+      const matchesDriveId = Boolean(
+        (targetMedia.drive_file_id && d.drive_file_id === targetMedia.drive_file_id) ||
+        (d.drive_file_id && driveIdsToDelete.has(d.drive_file_id))
+      );
+      const matchesUniqueCode = Boolean(targetMedia.unique_code && d.unique_code === targetMedia.unique_code);
+      return !(matchesDriveId || matchesUniqueCode);
+    });
+  }
+
+  let deletedFromDrive = false;
+  let queuedDriveDelete = false;
+  if (driveIdsToDelete.size > 0) {
+    data.pending_drive_deletes = data.pending_drive_deletes || [];
+    const headerDriveToken = req.headers['x-drive-access-token'] as string | undefined;
+    const driveToken = await getValidDriveServerToken(headerDriveToken).catch(() => null);
+    for (const driveId of driveIdsToDelete) {
+      if (driveToken) {
+        const delRes = await serverDeleteFileFromDrive(driveToken, driveId);
+        if (delRes.deleted) {
+          deletedFromDrive = true;
+          data.pending_drive_deletes = data.pending_drive_deletes.filter((pid) => pid !== driveId);
+          continue;
+        }
+      }
+      if (!data.pending_drive_deletes.includes(driveId)) {
+        data.pending_drive_deletes.push(driveId);
+      }
+      queuedDriveDelete = true;
+    }
+  }
+
+  // 8. Clear cached integrity audit reports so "Ver Detalhes" NEVER displays deleted media!
   integrityReportsCache.delete(`company_${companyId}`);
   integrityReportsCache.delete('admin_global');
 
-  // 8. Persist changes to disk and cloud
+  // 9. Persist changes to disk and cloud
   db.persist();
   try {
     await saveDatabaseToFirestoreNow(data);
@@ -3100,7 +3143,7 @@ apiRouter.delete('/company/media/:id', requireAuth, requireRole('company', 'admi
     console.warn('[DELETE Media] Failed to immediately save to Firestore:', syncErr);
   }
 
-  // 9. Inform active players and dashboards to update immediately
+  // 10. Inform active players and dashboards to update immediately
   try {
     realtimeHub.broadcastMediaChange(companyId, 'deleted', id);
     realtimeHub.sendRestartCommand({
@@ -3109,9 +3152,18 @@ apiRouter.delete('/company/media/:id', requireAuth, requireRole('company', 'admi
     });
   } catch {}
 
+  const successMessage = deletedFromDrive
+    ? `Mídia "${targetMedia.name}" excluída com sucesso do aplicativo, do Google Drive, do R2 e do servidor.`
+    : queuedDriveDelete
+    ? `Mídia "${targetMedia.name}" excluída do aplicativo! Ela será apagada do Google Drive assim que você sincronizar.`
+    : `Mídia "${targetMedia.name}" excluída com sucesso do sistema, do Cloudflare R2 e do disco local.`;
+
   res.json({
-    message: `Mídia "${targetMedia.name}" excluída com sucesso do sistema, do Cloudflare R2 e do disco local.`,
+    message: successMessage,
     deletedId: id,
+    deletedFromDrive,
+    queuedDriveDelete,
+    driveIds: Array.from(driveIdsToDelete),
   });
 });
 
@@ -5251,6 +5303,53 @@ async function serverUploadFileToDrive(
   };
 }
 
+function extractRealDriveFileId(item: { drive_file_id?: string | null; file_url?: string | null } | null | undefined): string | null {
+  if (!item) return null;
+  const direct = item.drive_file_id ? String(item.drive_file_id).trim() : '';
+  if (direct && !direct.startsWith('local-') && !direct.startsWith('file-')) {
+    return direct;
+  }
+  const url = item.file_url ? String(item.file_url).trim() : '';
+  if (!url) return null;
+  const streamMatch = url.match(/\/api\/drive\/stream\/([a-zA-Z0-9_-]{10,})/);
+  if (streamMatch?.[1]) return streamMatch[1];
+  const fileMatch = url.match(/drive\.google\.com\/file\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (fileMatch?.[1]) return fileMatch[1];
+  const lh3Match = url.match(/lh3\.googleusercontent\.com\/d\/([a-zA-Z0-9_-]{10,})/);
+  if (lh3Match?.[1]) return lh3Match[1];
+  const idParamMatch = url.match(/[?&]id=([a-zA-Z0-9_-]{10,})/);
+  if (idParamMatch?.[1] && url.includes('drive.google.com')) return idParamMatch[1];
+  return null;
+}
+
+async function serverDeleteFileFromDrive(
+  token: string,
+  fileId: string
+): Promise<{ deleted: boolean; notFound?: boolean; unauthorized?: boolean; error?: string }> {
+  try {
+    if (!token || !fileId || fileId.startsWith('local-') || fileId.startsWith('file-')) {
+      return { deleted: false, error: 'ID do Google Drive inválido ou apenas local' };
+    }
+    const res = await fetch(`${DRIVE_API_BASE}/${encodeURIComponent(fileId)}`, {
+      method: 'DELETE',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (res.ok || res.status === 204 || res.status === 404) {
+      return { deleted: true, notFound: res.status === 404 };
+    }
+    if (res.status === 401) {
+      return { deleted: false, unauthorized: true, error: 'Sessão do Google Drive expirada' };
+    }
+    const errBody = await res.json().catch(() => ({}));
+    return {
+      deleted: false,
+      error: (errBody as any)?.error?.message || `Erro ao excluir arquivo no Google Drive (${res.status})`,
+    };
+  } catch (err: any) {
+    return { deleted: false, error: err?.message || 'Erro de comunicação com Google Drive' };
+  }
+}
+
 /**
  * Generate an OAuth2 Access Token from a Google Cloud Service Account JSON key
  */
@@ -6344,7 +6443,34 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
     }
 
     let totalImported = 0;
+    let deletedFromDriveCount = 0;
     const importedItems: any[] = [];
+
+    // Flush any pending deletions queued when Drive was previously disconnected
+    if (Array.isArray(data.pending_drive_deletes) && data.pending_drive_deletes.length > 0) {
+      const remainingDeletes: string[] = [];
+      for (const pendingId of data.pending_drive_deletes) {
+        const delRes = await serverDeleteFileFromDrive(token, pendingId);
+        if (delRes.unauthorized) {
+          serverDriveFolderCache.clear();
+          db.updateDriveSettings({ access_token: '', token_expiry: 0 });
+          return res.status(401).json({
+            status: 'error',
+            driveAuthRequired: true,
+            error: 'Autorização do Google Drive expirada. Clique em "Sign in with Google" para reconectar.',
+          });
+        }
+        if (delRes.deleted) {
+          if (!delRes.notFound) deletedFromDriveCount++;
+        } else {
+          remainingDeletes.push(pendingId);
+        }
+      }
+      if (remainingDeletes.length !== data.pending_drive_deletes.length) {
+        data.pending_drive_deletes = remainingDeletes;
+        db.persist();
+      }
+    }
 
     // Helper to query Drive folder
     const listFilesInFolder = async (folderId: string) => {
@@ -6404,11 +6530,28 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
       for (const folder of foldersToScan) {
         const files = await listFilesInFolder(folder.id);
         for (const file of files) {
-          if (isMediaOrUrlDeleted(data, file.id) || isMediaOrUrlDeleted(data, file.name)) {
-            continue;
-          }
           const alreadyInMedia = data.media.some((m) => m.drive_file_id === file.id);
           const alreadyInDocs = data.drive_documents?.some((d) => d.drive_file_id === file.id);
+          const embeddedCodeMatch = String(file.name || '').match(/^((?:FOTO|VID|DOC)-[A-Z0-9]+-[A-Z0-9]+)/i);
+          const embeddedUniqueCode = embeddedCodeMatch?.[1] || '';
+
+          const isDeletedInApp =
+            !alreadyInMedia &&
+            !alreadyInDocs &&
+            (
+              isMediaOrUrlDeleted(data, file.id) ||
+              (embeddedUniqueCode ? isMediaOrUrlDeleted(data, embeddedUniqueCode) : false) ||
+              isMediaOrUrlDeleted(data, file.name)
+            );
+
+          if (isDeletedInApp) {
+            const delRes = await serverDeleteFileFromDrive(token, file.id);
+            if (delRes.deleted && !delRes.notFound) {
+              deletedFromDriveCount++;
+              console.log(`[Drive Scan & Import] Removed deleted app media "${file.name}" (${file.id}) from Google Drive.`);
+            }
+            continue;
+          }
 
           if (!alreadyInMedia && !alreadyInDocs) {
             // Make public reader
@@ -6480,14 +6623,19 @@ apiRouter.post('/drive/scan-and-import', requireAuth, async (req: AuthenticatedR
       }
     }
 
+    const parts: string[] = [];
+    if (totalImported > 0) parts.push(`${totalImported} nova(s) mídia(s) importada(s) do Drive`);
+    if (deletedFromDriveCount > 0) parts.push(`${deletedFromDriveCount} arquivo(s) apagado(s) do Google Drive para liberar espaço`);
+
     return res.json({
       status: 'ok',
       totalImported,
+      deletedFromDriveCount,
       importedItems,
       message:
-        totalImported > 0
-          ? `${totalImported} nova(s) mídia(s) do Google Drive importada(s) com sucesso para o sistema e disponíveis para o celular e TVs!`
-          : 'Nenhum novo arquivo pendente encontrado no Google Drive. Todas as mídias já estão sincronizadas!',
+        parts.length > 0
+          ? `${parts.join(' e ')} com sucesso!`
+          : 'Nenhum novo arquivo ou exclusão pendente no Google Drive. Tudo já está sincronizado!',
     });
   } catch (err: any) {
     console.error('[Drive Scan & Import] Error:', err);
@@ -6543,6 +6691,7 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
     let syncedCount = 0;
     let skippedCount = 0;
     let remainingCount = 0;
+    let deletedFromDriveCount = 0;
     let batchLimitReached = false;
     const syncedItems: any[] = [];
     const pendingBrowserMedia: Array<{
@@ -6558,6 +6707,30 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
       clientName?: string;
     }> = [];
     const errors: string[] = [];
+
+    // Process pending Drive deletions queued when Drive token was unavailable
+    if (Array.isArray(data.pending_drive_deletes) && data.pending_drive_deletes.length > 0) {
+      const remainingDeletes: string[] = [];
+      for (const pendingId of data.pending_drive_deletes) {
+        const delRes = await serverDeleteFileFromDrive(token, pendingId);
+        if (delRes.unauthorized) {
+          serverDriveFolderCache.clear();
+          db.updateDriveSettings({ access_token: '', token_expiry: 0 });
+          return res.status(401).json({
+            status: 'error',
+            driveAuthRequired: true,
+            error: 'Autorização do Google Drive expirada. Clique em "Sign in with Google" para reconectar.',
+          });
+        }
+        if (delRes.deleted) {
+          if (!delRes.notFound) deletedFromDriveCount++;
+        } else {
+          remainingDeletes.push(pendingId);
+          if (delRes.error) errors.push(`Erro ao excluir arquivo ${pendingId} do Drive: ${delRes.error}`);
+        }
+      }
+      data.pending_drive_deletes = remainingDeletes;
+    }
 
     for (const comp of targetCompanies) {
       const clientName = comp.trade_name || comp.legal_name || 'Cliente';
@@ -6789,7 +6962,7 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
       }
     }
 
-    if (syncedCount > 0) {
+    if (syncedCount > 0 || deletedFromDriveCount > 0) {
       db.persist();
     }
 
@@ -6797,6 +6970,7 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
       status: 'ok',
       syncedCount,
       skippedCount,
+      deletedFromDriveCount,
       remainingCount,
       hasMore: remainingCount > 0,
       pendingBrowserCount: pendingBrowserMedia.length,
@@ -6804,8 +6978,11 @@ apiRouter.post('/drive/sync-app-media', requireAuth, requireRole('company', 'adm
       syncedItems,
       errors,
       message:
-        syncedCount > 0
-          ? `${syncedCount} arquivo(s) do aplicativo salvo(s) na pasta "📸 Fotos com Código Único" no Google Drive!`
+        syncedCount > 0 || deletedFromDriveCount > 0
+          ? [
+              syncedCount > 0 ? `${syncedCount} arquivo(s) salvo(s) na pasta "📸 Fotos com Código Único" no Google Drive` : '',
+              deletedFromDriveCount > 0 ? `${deletedFromDriveCount} mídia(s) excluída(s) do Google Drive para liberar espaço` : '',
+            ].filter(Boolean).join(' e ') + '!'
           : pendingBrowserMedia.length > 0
           ? `${pendingBrowserMedia.length} arquivo(s) encontrado(s) apenas no cache local do navegador para envio.`
           : 'Todos os arquivos disponíveis no servidor já estão salvos na pasta Fotos do Google Drive.',
@@ -7384,11 +7561,44 @@ apiRouter.put('/drive/documents/:id', (req, res) => {
   res.json({ status: 'ok', document: updated });
 });
 
-apiRouter.delete('/drive/documents/:id', (req, res) => {
+apiRouter.delete('/drive/documents/:id', async (req, res) => {
   const id = req.params.id;
-  const success = db.deleteDriveDocument(id);
-  if (!success) {
+  const data = db.getData();
+  const docItem = (data.drive_documents || []).find((d) => d.id === id);
+  if (!docItem) {
     return res.status(404).json({ error: 'Documento não encontrado' });
   }
-  res.json({ status: 'ok', message: 'Documento excluído com sucesso' });
+
+  data.deleted_media_ids = data.deleted_media_ids || [];
+  for (const marker of [docItem.drive_file_id, docItem.unique_code, docItem.file_name]) {
+    if (marker && !data.deleted_media_ids.includes(marker)) {
+      data.deleted_media_ids.push(marker);
+    }
+  }
+
+  let deletedFromDrive = false;
+  const realDriveId = extractRealDriveFileId(docItem);
+  if (realDriveId) {
+    const headerDriveToken = req.headers['x-drive-access-token'] as string | undefined;
+    const driveToken = await getValidDriveServerToken(headerDriveToken).catch(() => null);
+    if (driveToken) {
+      const delRes = await serverDeleteFileFromDrive(driveToken, realDriveId);
+      if (delRes.deleted) {
+        deletedFromDrive = true;
+      } else {
+        data.pending_drive_deletes = data.pending_drive_deletes || [];
+        if (!data.pending_drive_deletes.includes(realDriveId)) {
+          data.pending_drive_deletes.push(realDriveId);
+        }
+      }
+    } else {
+      data.pending_drive_deletes = data.pending_drive_deletes || [];
+      if (!data.pending_drive_deletes.includes(realDriveId)) {
+        data.pending_drive_deletes.push(realDriveId);
+      }
+    }
+  }
+
+  db.deleteDriveDocument(id);
+  res.json({ status: 'ok', deletedFromDrive, message: 'Documento excluído com sucesso' });
 });
